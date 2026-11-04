@@ -1,11 +1,16 @@
 config GAOKUN3_FPCMD
-	bool "Gaokun3 FTE7001 restricted fingerprint transport"
+	bool "Gaokun3 FTE7001/GDIX5125 restricted fingerprint transport"
 	depends on QCOM_QSEECOM && QCOM_SCM=y
+	select CRC32
 	default n
 	help
-	  Fixed ioctl transport for the signed FocalTech fingerprint TA.
+	  Fixed ioctl transport for the signed fingerprint TA, driving either
+	  the FocalTech FTE7001 or the Goodix GDIX5125 sensor; user space
+	  selects the variant from the board straps.
 	  Requires the downstream QSEE app-load/shutdown/listener patch.
 	  No TA calls occur until userspace explicitly requests them.
+	  The Goodix path reads the sensor configuration template from
+	  /vendor/firmware/gaokun3-goodix-cfg.bin.
 
 # SPDX-License-Identifier: GPL-2.0-only
 #
