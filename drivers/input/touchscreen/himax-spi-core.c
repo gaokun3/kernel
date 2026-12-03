@@ -355,6 +355,7 @@ static int himax_mcu_register_read(struct himax_ts_data *ts, u32 addr, u8 *buf, 
 static int himax_mcu_register_write(struct himax_ts_data *ts, u32 addr, const u8 *buf, u32 len)
 {
 	int ret;
+	int restore_ret;
 
 	union himax_dword_data target_addr;
 
@@ -365,11 +366,11 @@ static int himax_mcu_register_write(struct himax_ts_data *ts, u32 addr, const u8
 	target_addr.dword = cpu_to_le32(addr);
 	ret = himax_write(ts, HIMAX_AHB_ADDR_BYTE_0,
 				target_addr.byte, buf, len + HIMAX_REG_SZ);
-	if (ret < 0) {
+	if (ret < 0)
 		dev_err(ts->dev, "%s: write ahb_addr_byte_0 failed\n", __func__);
-	}
 
-	return himax_mcu_set_burst_mode(ts, !(len > HIMAX_REG_SZ));
+	restore_ret = himax_mcu_set_burst_mode(ts, !(len > HIMAX_REG_SZ));
+	return ret ? ret : restore_ret;
 }
 
 /*
