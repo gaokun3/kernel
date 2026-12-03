@@ -6,6 +6,7 @@
 #include <linux/types.h>
 
 #define GAOKUN3_FP_STAGE_SIZE	SZ_4M
+#define GAOKUN3_FP_DEVICE	"gaokun3_fpcmd"
 
 int qcom_scm_gaokun3_fp_start(void *image, size_t size, u32 *app_id,
 			     bool *uncertain);

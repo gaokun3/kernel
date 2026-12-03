@@ -2459,9 +2459,15 @@ static void qcom_scm_qseecom_free(void *data)
 	platform_device_put(qseecom_dev);
 }
 
+static void qcom_scm_gaokun3_fp_unregister(void *data)
+{
+	platform_device_unregister(data);
+}
+
 static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 {
 	struct platform_device *qseecom_dev;
+	struct platform_device *fingerprint_dev;
 	u32 version;
 	int ret;
 
@@ -2503,7 +2509,21 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 		return ret;
 	}
 
-	return devm_add_action_or_reset(scm->dev, qcom_scm_qseecom_free, qseecom_dev);
+	ret = devm_add_action_or_reset(scm->dev, qcom_scm_qseecom_free, qseecom_dev);
+	if (ret)
+		return ret;
+
+	if (!IS_ENABLED(CONFIG_GAOKUN3_FPCMD) ||
+	    !of_machine_is_compatible("huawei,gaokun3"))
+		return 0;
+
+	fingerprint_dev = platform_device_register_data(scm->dev, GAOKUN3_FP_DEVICE,
+							PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(fingerprint_dev))
+		return PTR_ERR(fingerprint_dev);
+
+	return devm_add_action_or_reset(scm->dev, qcom_scm_gaokun3_fp_unregister,
+					fingerprint_dev);
 }
 
 #else /* CONFIG_QCOM_QSEECOM */
