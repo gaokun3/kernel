@@ -223,14 +223,16 @@
 
 		linux,cma {
 			compatible = "shared-dma-pool";
-			size = <0x0 0x8000000>;
 			/*
-			 * Keep the default CMA pool below 4 GiB: without this it is
-			 * allocated top-down at 0x878000000, where devices with a
-			 * 32-bit coherent mask (ath11k/MHI) cannot use it and fall
-			 * back to high-order ZONE_DMA buddy allocations on every
-			 * resume.
+			 * Camera (hi846 8MP ABGR8888) and the iris codec need
+			 * several 30 MiB contiguous buffers, so keep the pool at
+			 * 512 MiB. It has to stay below 4 GiB: without the
+			 * alloc-ranges it is allocated top-down at 0x878000000,
+			 * where devices with a 32-bit coherent mask (ath11k/MHI)
+			 * cannot use it and fall back to high-order ZONE_DMA buddy
+			 * allocations on every resume.
 			 */
+			size = <0x0 0x20000000>;
 			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
 			reusable;
 			linux,cma-default;
@@ -1058,6 +1060,33 @@
 	};
 };
 
+&spi20 {
+	pinctrl-0 = <&spi20_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	/*
+	 * The cascade slave of the panel's HX83121A pair, which senses the
+	 * active pen (ACPI THPB/HIMX0002 on \_SB.SP21).  It has no reset line
+	 * of its own: it is reset together with the master.
+	 */
+	pen@0 {
+		compatible = "himax,hx83121a-pen-slave";
+		reg = <0>;
+
+		interrupts-extended = <&tlmm 39 IRQ_TYPE_LEVEL_LOW>;
+
+		/* re-initialised after the screen comes back on */
+		panel = <&panel>;
+
+		spi-max-frequency = <12000000>;
+
+		pinctrl-0 = <&ts1_default>;
+		pinctrl-names = "default";
+	};
+};
+
 &i2c15 {
 	clock-frequency = <400000>;
 
@@ -1200,10 +1229,12 @@
 		compatible = "boe,ppc357db1-4", "himax,hx83121a";
 		reg = <0>;
 
-		pinctrl-0 = <&disp_reset_n>, <&mdp_vsync_active>;
+		pinctrl-0 = <&disp_reset_n>, <&mdp_vsync_active>, <&panel_id_default>;
 		pinctrl-names = "default";
 
 		reset-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
+		panel-id-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>,
+				 <&tlmm 91 GPIO_ACTIVE_HIGH>;
 
 		vddi-supply = <&vreg_l2b>;
 		avdd-supply = <&vreg_avdd_5p5>;
@@ -1945,6 +1976,12 @@
 		bias-disable;
 	};
 
+	panel_id_default: panel-id-default-state {
+		pins = "gpio91", "gpio102";
+		function = "gpio";
+		bias-disable;
+	};
+
 	pcie2a_default: pcie2a-default-state {
 		clkreq-n-pins {
 			pins = "gpio142";
@@ -2011,6 +2048,43 @@
 		};
 	};
 
+	/*
+	 * qup20 is gpio87-90 plus gpio92, but gpio92 is the rear camera
+	 * regulator enable on this board: only the four SPI pins are muxed.
+	 */
+	spi20_default: spi20-default-state {
+		miso-n-pins {
+			pins = "gpio87";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		mosi-n-pins {
+			pins = "gpio88";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+
+		clk-n-pins {
+			pins = "gpio89";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+
+		cs-n-pins {
+			pins = "gpio90";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+	};
+
 	spi6_default: spi6-default-state {
 		miso-n-pins {
 			pins = "gpio154";
@@ -2054,6 +2128,15 @@
 
 		reset-n-pins {
 			pins = "gpio99";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	ts1_default: ts1-default-state {
+		int-n-pins {
+			pins = "gpio39";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
