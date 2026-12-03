@@ -246,6 +246,25 @@
 	};
 
 	thermal-zones {
+		/*
+		 * Expose the big-cluster TSENS sensor (&tsens1 9) as standard
+		 * "cpu-thermal" so Linux desktop monitors (GNOME Resources,
+		 * Mission Center, etc.) recognize the CPU package temperature.
+		 */
+		/delete-node/ cluster1-thermal;
+
+		cpu-thermal {
+			thermal-sensors = <&tsens1 9>;
+
+			trips {
+				cpu-crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+		};
+
 		/* First-stage CPU thermal policy; implemented by GPT-6.1-Sol. */
 		cpu0-thermal {
 			polling-delay-passive = <250>;
