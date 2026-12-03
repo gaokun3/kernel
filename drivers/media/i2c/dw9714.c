@@ -27,11 +27,16 @@
 #define DW9714_CTRL_STEPS	16
 #define DW9714_CTRL_DELAY_US	1000
 /*
- * S[3:2] = 0x00, codes per step for "Linear Slope Control"
- * S[1:0] = 0x00, step period
+ * S[3:2] = 0x01, 1 code per step for "Linear Slope Control" (LSC)
+ * S[1:0] = 0x02, ~200 us step period (100 codes in ~20 ms, silent VCM motion)
  */
-#define DW9714_DEFAULT_S 0x0
-#define DW9714_VAL(data, s) ((data) << 4 | (s))
+#define DW9714_DEFAULT_S 0x06
+#define DW9714_VAL(data, s) ((data) << 4 | ((s) & 0x0f))
+
+static unsigned char slew_mode = DW9714_DEFAULT_S;
+module_param(slew_mode, byte, 0644);
+MODULE_PARM_DESC(slew_mode,
+		 "DW9714 LSC slew control S[3:0] (0=direct, 0x05=1code/100us, 0x06=1code/200us, 0x07=1code/400us)");
 
 /* dw9714 device structure */
 struct dw9714_device {
@@ -71,7 +76,7 @@ static int dw9714_t_focus_vcm(struct dw9714_device *dw9714_dev, u16 val)
 
 	dw9714_dev->current_val = val;
 
-	return dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
+	return dw9714_i2c_write(client, DW9714_VAL(val, slew_mode));
 }
 
 static int dw9714_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -257,7 +262,7 @@ static int __maybe_unused dw9714_vcm_suspend(struct device *dev)
 	for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
 	     val >= 0; val -= DW9714_CTRL_STEPS) {
 		ret = dw9714_i2c_write(client,
-				       DW9714_VAL(val, DW9714_DEFAULT_S));
+				       DW9714_VAL(val, slew_mode));
 		if (ret)
 			dev_err_once(dev, "%s I2C failure: %d", __func__, ret);
 		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
@@ -296,7 +301,7 @@ static int __maybe_unused dw9714_vcm_resume(struct device *dev)
 	     val < dw9714_dev->current_val + DW9714_CTRL_STEPS - 1;
 	     val += DW9714_CTRL_STEPS) {
 		ret = dw9714_i2c_write(client,
-				       DW9714_VAL(val, DW9714_DEFAULT_S));
+				       DW9714_VAL(val, slew_mode));
 		if (ret)
 			dev_err_ratelimited(dev, "%s I2C failure: %d",
 					    __func__, ret);
