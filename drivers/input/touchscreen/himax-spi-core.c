@@ -18,6 +18,8 @@
 #include <linux/limits.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/unaligned.h>
 
 static bool disable_pressure = true;
 module_param(disable_pressure, bool, 0444);
@@ -50,6 +52,17 @@ MODULE_PARM_DESC(fast_idle, "Skip touch solving after 30 seconds of empty frames
 (HIMAX_HX83121A_STACK_SIZE + \
 (2 + HIMAX_MAX_RX * HIMAX_MAX_TX + \
 HIMAX_MAX_TX + HIMAX_MAX_RX) * 2)
+
+#define HIMAX_FRAME_HEADER				0xa55a
+#define HIMAX_FRAME_CHECK_OFFSET			2
+#define HIMAX_FRAME_GRID_OFFSET				4
+#define HIMAX_FRAME_STATUS_OFFSET			(HIMAX_FRAME_GRID_OFFSET + HX_PIXELS * 2)
+#define HIMAX_FRAME_CHECK_SIZE				(HIMAX_FRAME_STATUS_OFFSET + 128 * 2)
+#define HIMAX_STATUS_FW_RESET				6
+#define HIMAX_BAD_FRAME_LIMIT				5
+#define HIMAX_CHECK_RECOVERY_LIMIT			3
+
+static_assert(HIMAX_FRAME_CHECK_SIZE <= HIMAX_HX83121A_FULL_STACK_SZ);
 
 /* Clear 4 bytes data */
 #define HIMAX_DATA_CLEAR				0x00000000
@@ -135,6 +148,16 @@ struct himax_ts_data {
 	bool panel_enabled;
 	bool shutting_down;
 	bool awaiting_empty_frame;
+	bool gaokun3;
+	bool frame_checks;
+	bool frame_format_seen;
+	u8 bad_frames;
+	u8 checksum_recoveries;
+	u8 restart_recoveries;
+	u32 frames_read_err;
+	u32 frames_bad;
+	u32 fw_resets;
+	u32 recoveries;
 	u16 empty_frames;
 	u64 fast_idle_skipped;
 	u64 fast_idle_wakeups;
@@ -428,17 +451,6 @@ static void himax_unlock(struct himax_ts_data *ts)
 	mutex_unlock(&ts->op_lock);
 }
 
-static void himax_mcu_ic_reset(struct himax_ts_data *ts, bool int_off)
-{
-	if (int_off)
-		himax_int_enable(ts, false);
-
-	himax_pin_reset(ts);
-
-	if (int_off)
-		himax_int_enable(ts, true);
-}
-
 /**
  * sense_off: stop MCU
  * 1. request FW to stop
@@ -557,7 +569,7 @@ static int himax_sense_on(struct himax_ts_data *ts, bool sw_reset)
 		return ret;
 	usleep_range(10000, 11000);
 	if (!sw_reset) {
-		himax_mcu_ic_reset(ts, false);
+		himax_pin_reset(ts);
 	} else {
 		data.word[0] = cpu_to_le16(HIMAX_AHB_CMD_LEAVE_SAFE_MODE);
 		ret = himax_write(ts, HIMAX_AHB_ADDR_PSW_LB, NULL, data.byte, 2);
@@ -675,6 +687,7 @@ static int himax_hw_reinit(struct himax_ts_data *ts, bool check_crc)
 	int ret;
 
 	ts->awaiting_empty_frame = true;
+	ts->bad_frames = 0;
 	himax_release_all_touches(ts);
 
 	ret = hx83121a_chip_detect(ts);
@@ -791,11 +804,18 @@ static int himax_panel_enabled(struct drm_panel_follower *follower)
 	}
 
 	ts->panel_enabled = true;
-	himax_unlock(ts);
-
 	mod_delayed_work(system_wq, &ts->panel_reinit_work,
 			 msecs_to_jiffies(HIMAX_PANEL_ENABLE_SETTLE_MS));
+	himax_unlock(ts);
 	return 0;
+}
+
+static void himax_panel_going_off(struct himax_ts_data *ts)
+{
+	mutex_lock(&ts->op_lock);
+	ts->panel_enabled = false;
+	mutex_unlock(&ts->op_lock);
+	cancel_delayed_work_sync(&ts->panel_reinit_work);
 }
 
 static int himax_panel_disabling(struct drm_panel_follower *follower)
@@ -803,10 +823,9 @@ static int himax_panel_disabling(struct drm_panel_follower *follower)
 	struct himax_ts_data *ts = container_of(follower, struct himax_ts_data,
 						panel_follower);
 
-	cancel_delayed_work_sync(&ts->panel_reinit_work);
+	himax_panel_going_off(ts);
 
 	himax_lock(ts);
-	ts->panel_enabled = false;
 	if (ts->panel_prepared)
 		himax_power_down(ts);
 	himax_unlock(ts);
@@ -819,10 +838,9 @@ static int himax_panel_unpreparing(struct drm_panel_follower *follower)
 	struct himax_ts_data *ts = container_of(follower, struct himax_ts_data,
 						panel_follower);
 
-	cancel_delayed_work_sync(&ts->panel_reinit_work);
+	himax_panel_going_off(ts);
 
 	himax_lock(ts);
-	ts->panel_enabled = false;
 	ts->panel_prepared = false;
 	himax_power_down(ts);
 	himax_unlock(ts);
@@ -1026,6 +1044,18 @@ static ssize_t fast_idle_stats_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(fast_idle_stats);
 
+static ssize_t frame_stats_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct himax_ts_data *ts = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "checksum=%u read_errors=%u bad_frames=%u fw_resets=%u recoveries=%u\n",
+			  READ_ONCE(ts->frame_checks), READ_ONCE(ts->frames_read_err),
+			  READ_ONCE(ts->frames_bad), READ_ONCE(ts->fw_resets),
+			  READ_ONCE(ts->recoveries));
+}
+static DEVICE_ATTR_RO(frame_stats);
+
 static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_cmf_enabled.attr,
 	&dev_attr_cmf_exclusion.attr,
@@ -1055,6 +1085,7 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_start_debounce.attr,
 	&dev_attr_track_jump_dist2.attr,
 	&dev_attr_fast_idle_stats.attr,
+	&dev_attr_frame_stats.attr,
 	NULL,
 };
 
@@ -1086,15 +1117,87 @@ static int hx83121a_gaokun_read_event_stack(struct himax_ts_data *ts)
 	for (i = 0; i < length; i += max_trunk_sz) {
 		ret = himax_spi_read(ts, HIMAX_AHB_ADDR_EVENT_STACK, buf + i,
 				 min(length - i, max_trunk_sz));
-		if (ret) {
-			dev_err(ts->dev, "%s: read event stack error!\n", __func__);
+		if (ret)
 			return ret;
-		}
 	}
 
 	return 0;
 }
 
+static bool himax_frame_checksum_valid(const u8 *frame)
+{
+	u32 sum = 0;
+	unsigned int offset;
+
+	for (offset = HIMAX_FRAME_CHECK_OFFSET; offset < HIMAX_FRAME_CHECK_SIZE; offset += 2)
+		sum += get_unaligned_le16(frame + offset);
+
+	return sum && !(sum & 0xffff);
+}
+
+static u16 himax_frame_status(const u8 *frame, unsigned int word)
+{
+	return get_unaligned_le16(frame + HIMAX_FRAME_STATUS_OFFSET + word * 2);
+}
+
+static void himax_frame_recover(struct himax_ts_data *ts, const char *why)
+{
+	ts->bad_frames = 0;
+	ts->recoveries++;
+	ts->awaiting_empty_frame = true;
+	dev_warn_ratelimited(ts->dev, "%s, reinitializing touch controller\n", why);
+	himax_release_all_touches(ts);
+	himax_int_enable(ts, false);
+	mod_delayed_work(system_wq, &ts->panel_reinit_work, 0);
+}
+
+static bool himax_frame_ready(struct himax_ts_data *ts)
+{
+	const u8 *frame = ts->event_buf;
+
+	if (ts->gaokun3 &&
+	    (get_unaligned_le16(frame) != HIMAX_FRAME_HEADER ||
+	     (!ts->frame_checks &&
+	      !memchr_inv(frame + HIMAX_FRAME_GRID_OFFSET, 0, HX_PIXELS * 2)))) {
+		ts->frames_bad++;
+		if (++ts->bad_frames >= HIMAX_BAD_FRAME_LIMIT)
+			himax_frame_recover(ts, "invalid or empty event stack");
+		return false;
+	}
+
+	if (ts->frame_checks && !himax_frame_checksum_valid(frame)) {
+		ts->frames_bad++;
+		if (++ts->bad_frames >= HIMAX_BAD_FRAME_LIMIT) {
+			if (!ts->frame_format_seen &&
+			    ts->checksum_recoveries == HIMAX_CHECK_RECOVERY_LIMIT) {
+				ts->frame_checks = false;
+				ts->bad_frames = 0;
+				dev_warn(ts->dev, "unknown event stack checksum format, checking header only\n");
+			} else {
+				if (!ts->frame_format_seen)
+					ts->checksum_recoveries++;
+				himax_frame_recover(ts, "invalid event stack checksum");
+			}
+		}
+		return false;
+	}
+
+	ts->bad_frames = 0;
+	if (!ts->frame_checks)
+		return true;
+
+	ts->frame_format_seen = true;
+	if (himax_frame_status(frame, HIMAX_STATUS_FW_RESET)) {
+		ts->fw_resets++;
+		if (ts->restart_recoveries < HIMAX_CHECK_RECOVERY_LIMIT) {
+			ts->restart_recoveries++;
+			himax_frame_recover(ts, "touch firmware restarted");
+		}
+		return false;
+	}
+	ts->restart_recoveries = 0;
+	return true;
+}
 
 static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 {
@@ -1136,9 +1239,6 @@ static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 	input_mt_sync_frame(ts->input_dev);
 	input_sync(ts->input_dev);
 }
-
-/* Byte offset into the SPI event buffer where the raw capacitance grid starts. */
-#define OFST 4
 
 static bool himax_tracks_active(const struct hx_algo *algo)
 {
@@ -1182,7 +1282,7 @@ static bool himax_fast_idle_raw_activity(const struct hx_algo *algo,
 static irqreturn_t himax_ts_thread(int irq, void *data)
 {
 	struct himax_ts_data *ts = data;
-	u16 *ptr = (u16 *)(ts->event_buf + OFST);
+	u16 *ptr = (u16 *)(ts->event_buf + HIMAX_FRAME_GRID_OFFSET);
 	struct hx_algo *algo = ts->algo;
 	struct input_mt_pos pos[HIMAX_MAX_TOUCH];
 	int cnt;
@@ -1197,16 +1297,19 @@ static irqreturn_t himax_ts_thread(int irq, void *data)
 		goto out_unlock;
 	}
 
+	if (ts->shutting_down || !ts->panel_prepared || !ts->panel_enabled)
+		goto out_unlock;
+
 	if (hx83121a_gaokun_read_event_stack(ts)) {
-		dev_err(ts->dev, "failed to get touch data!\n");
-		ts->awaiting_empty_frame = true;
-		himax_release_all_touches(ts);
-		himax_mcu_ic_reset(ts, true);
-		irq_ret = IRQ_NONE;
+		dev_err_ratelimited(ts->dev, "failed to read event stack\n");
+		ts->frames_read_err++;
+		if (++ts->bad_frames >= HIMAX_BAD_FRAME_LIMIT)
+			himax_frame_recover(ts, "event stack reads keep failing");
 		goto out_unlock;
 	}
 
-	// dump_frame((void *)ptr - OFST, true);
+	if (!himax_frame_ready(ts))
+		goto out_unlock;
 
 	if (!fast_idle) {
 		ts->empty_frames = 0;
@@ -1495,6 +1598,8 @@ static int himax_spi_probe(struct spi_device *spi)
 	spi->cs_setup.value = HIMAX_SPI_CS_SETUP_TIME;
 
 	ts->spi = spi;
+	ts->gaokun3 = of_machine_is_compatible("huawei,gaokun3");
+	ts->frame_checks = ts->gaokun3;
 	/*
 	 * spi_xfer_max_sz includes the read header.  Leave room for it so
 	 * max_trunk_sz covers one complete event stack in a single transfer.
@@ -1565,13 +1670,15 @@ static void himax_spi_remove(struct spi_device *spi)
 {
 	struct himax_ts_data *ts = spi_get_drvdata(spi);
 
-	cancel_delayed_work_sync(&ts->panel_reinit_work);
-
-	himax_lock(ts);
+	mutex_lock(&ts->op_lock);
 	ts->shutting_down = true;
 	ts->panel_enabled = false;
-	ts->panel_prepared = false;
+	mutex_unlock(&ts->op_lock);
+	cancel_delayed_work_sync(&ts->panel_reinit_work);
 	device_remove_file(ts->dev, &dev_attr_inplace_reset);
+
+	himax_lock(ts);
+	ts->panel_prepared = false;
 	himax_power_down(ts);
 	himax_unlock(ts);
 }
