@@ -46,11 +46,11 @@ static_assert(GDX_IMG_PIXELS * sizeof(u16) <= FP_CAPTURE_MAX);
 #define FP_SENSOR_MARKER 0x02
 #define FP_SENSOR_OK 0x04
 
-static char *fp_img_path = "/vendor/firmware/fingerpr.mbn";
+static char *fp_img_path = "/lib/firmware/qcom/sc8280xp/HUAWEI/gaokun3/fingerpr.mbn";
 module_param(fp_img_path, charp, 0400);
 MODULE_PARM_DESC(fp_img_path, "path to the vendor-supplied fingerprint TA image");
 
-static char *gdx_cfg_path = "/vendor/firmware/gaokun3-goodix-cfg.bin";
+static char *gdx_cfg_path = "/lib/firmware/qcom/sc8280xp/HUAWEI/gaokun3/gaokun3-goodix-cfg.bin";
 module_param(gdx_cfg_path, charp, 0400);
 MODULE_PARM_DESC(gdx_cfg_path,
 		 "Goodix sensor type 14 configuration template from gfspi.dll");
