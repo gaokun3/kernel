@@ -65,6 +65,12 @@ struct hx_contact {
  * @age:        frames the slot has been active
  * @missed:     consecutive frames the slot had no matching detection
  * @debounce:   remaining debounce frames before the slot is reported
+ * @tap_reported: a down position has already been reported
+ * @tap_locked: continue reporting the first position
+ * @tap_anchor: first reported (smoothed) position
+ * @tap_ref: first reported sample's raw detection position
+ * @tap_last: previous raw detection position
+ * @tap_signal_peak: strongest integrated signal of this contact
  */
 struct hx_track {
 	bool active;
@@ -76,6 +82,12 @@ struct hx_track {
 	u8   age;
 	u8   missed;
 	u8   debounce;
+	bool tap_reported;
+	bool tap_locked;
+	struct input_mt_pos tap_anchor;
+	struct input_mt_pos tap_ref;
+	struct input_mt_pos tap_last;
+	s32 tap_signal_peak;
 };
 
 /**
@@ -159,6 +171,8 @@ struct hx_algo {
 	bool track_active_guard;   /* kill stray tracks before 1st stable  */
 	u8   track_start_debounce; /* frames to confirm touch_active       */
 	s32  track_jump_dist2;     /* position jump → force lift+repress   */
+	bool track_tap_lock;
+	s32  track_tap_floor;
 };
 
 /* ---- Public API ---- */
@@ -184,6 +198,8 @@ void hx_expand_and_resolve(struct hx_algo *algo,
 /* Phase 3A: greedy tracker update (with velocity prediction) */
 void hx_track_contacts(struct hx_algo *algo,
 		       struct input_mt_pos *det, int det_cnt);
+void hx_track_report_pos(const struct hx_algo *algo, struct hx_track *trk,
+			 struct input_mt_pos *pos);
 
 /* Count slots that have passed debounce */
 int hx_count_stable_tracks(struct hx_algo *algo);

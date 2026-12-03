@@ -27,6 +27,10 @@
 #define HIMAX_TRACK_MATCH_DIST2   (420 * 420)
 #define HIMAX_TRACK_LOST_FRAMES   3
 #define HIMAX_NEW_TOUCH_DEBOUNCE  2
+#define HX_TAP_RADIUS	20
+#define HX_TAP_STEP	15
+#define HX_TAP_HARD	22
+#define HX_TAP_FALL	50
 
 /* ======================================================================== */
 /* Initialisation                                                            */
@@ -61,6 +65,8 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->track_active_guard   = true;
 	algo->track_start_debounce = 2;
 	algo->track_jump_dist2     = 0;  /* disabled by default */
+	algo->track_tap_lock       = true;
+	algo->track_tap_floor      = 35;
 }
 
 /* ======================================================================== */
@@ -966,6 +972,55 @@ static void hx_reset_track(struct hx_track *trk)
 	memset(trk, 0, sizeof(*trk));
 }
 
+static s64 hx_tap_dist2(const struct input_mt_pos *pos,
+			const struct input_mt_pos *ref)
+{
+	s64 dx = (s64)pos->x - ref->x;
+	s64 dy = (s64)pos->y - ref->y;
+
+	return dx * dx + dy * dy;
+}
+
+static void hx_track_update_tap(const struct hx_algo *algo, struct hx_track *trk,
+				const struct input_mt_pos *pos)
+{
+	s32 floor = clamp_t(s32, READ_ONCE(algo->track_tap_floor), 0, HX_TAP_FALL);
+	s64 signal = (s64)trk->signal_sum * 100;
+	s64 dist2;
+
+	trk->tap_signal_peak = max(trk->tap_signal_peak, trk->signal_sum);
+	if (trk->tap_locked) {
+		dist2 = hx_tap_dist2(pos, &trk->tap_ref);
+		if (!READ_ONCE(algo->track_tap_lock))
+			trk->tap_locked = false;
+		else if (signal < (s64)floor * trk->tap_signal_peak)
+			trk->tap_locked = dist2 <= 4 * HX_TAP_HARD * HX_TAP_HARD;
+		else if (signal < (s64)HX_TAP_FALL * trk->tap_signal_peak)
+			trk->tap_locked = dist2 <= HX_TAP_HARD * HX_TAP_HARD;
+		else
+			trk->tap_locked = dist2 <= HX_TAP_RADIUS * HX_TAP_RADIUS &&
+					  hx_tap_dist2(pos, &trk->tap_last) <
+					  HX_TAP_STEP * HX_TAP_STEP;
+	}
+	trk->tap_last = *pos;
+}
+
+void hx_track_report_pos(const struct hx_algo *algo, struct hx_track *trk,
+			 struct input_mt_pos *pos)
+{
+	pos->x = trk->x;
+	pos->y = trk->y;
+	if (!trk->tap_reported) {
+		trk->tap_reported = true;
+		trk->tap_locked = READ_ONCE(algo->track_tap_lock);
+		trk->tap_anchor = *pos;
+		trk->tap_ref = trk->tap_last;
+	}
+
+	if (trk->tap_locked)
+		*pos = trk->tap_anchor;
+}
+
 void hx_track_contacts(struct hx_algo *algo,
 		       struct input_mt_pos *det, int det_cnt)
 {
@@ -1061,6 +1116,7 @@ void hx_track_contacts(struct hx_algo *algo,
 		trk->missed = 0;
 		if (m->det_idx < algo->contact_count)
 			trk->signal_sum = algo->contacts[m->det_idx].signal_sum;
+		hx_track_update_tap(algo, trk, &det[m->det_idx]);
 		if (trk->age < U8_MAX)
 			trk->age++;
 		if (trk->debounce > 0)
@@ -1118,6 +1174,7 @@ void hx_track_contacts(struct hx_algo *algo,
 		trk->vy       = 0;
 		if (j < algo->contact_count)
 			trk->signal_sum = algo->contacts[j].signal_sum;
+		hx_track_update_tap(algo, trk, &det[j]);
 	}
 }
 

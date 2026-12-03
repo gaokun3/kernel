@@ -1029,6 +1029,8 @@ HX_ALGO_ATTR_BOOL_RW(track_smoothing);
 HX_ALGO_ATTR_BOOL_RW(track_active_guard);
 HX_ALGO_ATTR_U8_RW(track_start_debounce);
 HX_ALGO_ATTR_S32_RW(track_jump_dist2);
+HX_ALGO_ATTR_BOOL_RW(track_tap_lock);
+HX_ALGO_ATTR_S32_RW(track_tap_floor);
 
 static ssize_t fast_idle_stats_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
@@ -1084,6 +1086,8 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_active_guard.attr,
 	&dev_attr_track_start_debounce.attr,
 	&dev_attr_track_jump_dist2.attr,
+	&dev_attr_track_tap_lock.attr,
+	&dev_attr_track_tap_floor.attr,
 	&dev_attr_fast_idle_stats.attr,
 	&dev_attr_frame_stats.attr,
 	NULL,
@@ -1207,22 +1211,23 @@ static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 		return;
 
 	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
-		bool on = report_on && ts->algo->tracks[i].active &&
-			  ts->algo->tracks[i].debounce == 0;
+		struct hx_track *trk = &ts->algo->tracks[i];
+		struct input_mt_pos pos;
+		bool on = report_on && trk->active && trk->debounce == 0;
 
 		input_mt_slot(ts->input_dev, i);
 		input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, on);
 		if (!on)
 			continue;
 
-		touchscreen_report_pos(ts->input_dev, &ts->props,
-				       ts->algo->tracks[i].x, ts->algo->tracks[i].y, true);
+		hx_track_report_pos(ts->algo, trk, &pos);
+		touchscreen_report_pos(ts->input_dev, &ts->props, pos.x, pos.y, true);
 		if (!disable_pressure) {
 			if (ts->algo->pressure_enabled) {
 				input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR,
-						 min_t(s32, int_sqrt(ts->algo->tracks[i].signal_sum >> 4) * 4, 255));
+						 min_t(s32, int_sqrt(trk->signal_sum >> 4) * 4, 255));
 				input_report_abs(ts->input_dev, ABS_MT_PRESSURE,
-						 clamp_t(s32, ts->algo->tracks[i].signal_sum >> 2, 0, 4095));
+						 clamp_t(s32, trk->signal_sum >> 2, 0, 4095));
 			} else {
 				input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR, 1);
 				input_report_abs(ts->input_dev, ABS_MT_PRESSURE, 4095);
