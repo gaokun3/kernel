@@ -10,13 +10,49 @@
 
 #include <linux/err.h>
 #include <linux/export.h>
+#include <linux/jiffies.h>
+#include <linux/minmax.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
+#include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <linux/string.h>
+#include <linux/xarray.h>
 
 #include "thermal_core.h"
+
+/* Upper bound of thermal-constant-1/-2, keeps the equation well within s64. */
+#define THERMAL_OF_TC_MAX	U16_MAX
+
+/**
+ * struct thermal_of_trend - passive cooling equation of one trip
+ * @enabled: the trip has valid thermal-constant-1, thermal-constant-2 and
+ *	     sampling-period-ms, see thermal_of_get_trend()
+ * @tc1: weight of the temperature change since the previous evaluation (_TC1)
+ * @tc2: weight of the distance from the trip temperature (_TC2)
+ * @period_ns: time between evaluations (_TSP)
+ * @last_ns: boot time of the previous evaluation, 0 if there is none since the
+ *	     zone last went below the trip threshold
+ * @last_temp: zone temperature at the previous evaluation
+ */
+struct thermal_of_trend {
+	bool enabled;
+	u32 tc1;
+	u32 tc2;
+	u64 period_ns;
+	u64 last_ns;
+	int last_temp;
+};
+
+/*
+ * Arrays of struct thermal_of_trend, one entry per trip in the order of the
+ * zone's trips[], indexed by zone id. Only zones with at least one such trip
+ * have an entry. The data does not hang off thermal_trip.priv: that holds the
+ * trip node for the cooling map lookup, and some sensor drivers reuse it once
+ * the zone is registered.
+ */
+static DEFINE_XARRAY(thermal_of_trends);
 
 /***   functions parsing device tree nodes   ***/
 
@@ -60,8 +96,41 @@ static int thermal_of_get_trip_type(struct device_node *np,
 	return -ENODEV;
 }
 
+static void thermal_of_trip_trend_init(struct device_node *np,
+				       const struct thermal_trip *trip,
+				       struct thermal_of_trend *tr)
+{
+	u32 period_ms = 0;
+	int found = 0;
+
+	found += !of_property_read_u32(np, "thermal-constant-1", &tr->tc1);
+	found += !of_property_read_u32(np, "thermal-constant-2", &tr->tc2);
+	found += !of_property_read_u32(np, "sampling-period-ms", &period_ms);
+	if (!found &&
+	    !of_property_present(np, "thermal-constant-1") &&
+	    !of_property_present(np, "thermal-constant-2") &&
+	    !of_property_present(np, "sampling-period-ms"))
+		return;
+
+	if (trip->type != THERMAL_TRIP_PASSIVE) {
+		pr_warn("%pOF: passive cooling constants on a %s trip, ignored\n",
+			np, trip_types[trip->type]);
+		return;
+	}
+
+	if (found != 3 || !period_ms || (!tr->tc1 && !tr->tc2) ||
+	    tr->tc1 > THERMAL_OF_TC_MAX || tr->tc2 > THERMAL_OF_TC_MAX) {
+		pr_warn("%pOF: invalid passive cooling constants, ignored\n", np);
+		return;
+	}
+
+	tr->period_ns = (u64)period_ms * NSEC_PER_MSEC;
+	tr->enabled = true;
+}
+
 static int thermal_of_populate_trip(struct device_node *np,
-				    struct thermal_trip *trip)
+				    struct thermal_trip *trip,
+				    struct thermal_of_trend *tr)
 {
 	int prop;
 	int ret;
@@ -90,14 +159,19 @@ static int thermal_of_populate_trip(struct device_node *np,
 
 	trip->priv = np;
 
+	if (tr)
+		thermal_of_trip_trend_init(np, trip, tr);
+
 	return 0;
 }
 
-static struct thermal_trip *thermal_of_trips_init(struct device_node *np, int *ntrips)
+static struct thermal_trip *thermal_of_trips_init(struct device_node *np, int *ntrips,
+						  struct thermal_of_trend **trends)
 {
 	int ret, count;
 
 	*ntrips = 0;
+	*trends = NULL;
 
 	struct device_node *trips __free(device_node) = of_get_child_by_name(np, "trips");
 	if (!trips)
@@ -111,16 +185,129 @@ static struct thermal_trip *thermal_of_trips_init(struct device_node *np, int *n
 	if (!tt)
 		return ERR_PTR(-ENOMEM);
 
+	/* Without memory for this, the zone keeps the core's trend. */
+	struct thermal_of_trend *tr __free(kfree) = kzalloc_objs(*tr, count);
+
 	count = 0;
 	for_each_child_of_node_scoped(trips, trip) {
-		ret = thermal_of_populate_trip(trip, &tt[count++]);
+		ret = thermal_of_populate_trip(trip, &tt[count], tr ? &tr[count] : NULL);
 		if (ret)
 			return ERR_PTR(ret);
+		count++;
 	}
 
 	*ntrips = count;
+	*trends = no_free_ptr(tr);
 
 	return no_free_ptr(tt);
+}
+
+/*
+ * An ACPI thermal zone describes passive cooling with _TC1, _TC2 and _TSP.
+ * Every _TSP the OS evaluates
+ *
+ *   dP = _TC1 * (Tn - Tn-1) + _TC2 * (Tn - Tt)
+ *
+ * and lowers performance while dP is positive, so the mitigation keeps
+ * deepening as long as the zone stays above the trip temperature Tt. The
+ * comparison of the last two readings that is used otherwise stops deepening
+ * as soon as the temperature levels off, wherever that is.
+ *
+ * Like the ACPI thermal driver, report the sign of dP as the trend of the trip.
+ * step_wise turns that into one cooling state per evaluation.
+ */
+static int thermal_of_get_trend(struct thermal_zone_device *tz,
+				const struct thermal_trip *trip,
+				enum thermal_trend *trend)
+{
+	const struct thermal_trip_desc *td = trip_to_trip_desc(trip);
+	struct thermal_of_trend *trends, *tr;
+	int temp = tz->temperature;
+	u64 now, elapsed, slack;
+	unsigned long poll_delay = tz->passive_delay_jiffies ?: tz->polling_delay_jiffies;
+	s64 dp;
+
+	lockdep_assert_held(&tz->lock);
+
+	trends = xa_load(&thermal_of_trends, tz->id);
+	if (!trends)
+		return -EINVAL;
+
+	tr = &trends[thermal_zone_trip_id(tz, trip)];
+	if (!tr->enabled)
+		return -EINVAL;
+
+	/*
+	 * Below the threshold step_wise ends the mitigation only on a dropping
+	 * trend, and the core stops passive polling after this update. Any other
+	 * answer would leave the cooling devices throttled.
+	 */
+	if (temp < td->threshold) {
+		tr->last_ns = 0;
+		*trend = THERMAL_TREND_DROPPING;
+		return 0;
+	}
+
+	now = ktime_get_boottime_ns();
+	elapsed = now - tr->last_ns;
+
+	/*
+	 * The zone has just reached the trip temperature: start the mitigation.
+	 * dP is not negative here, but at exactly Tt it is 0, which would leave
+	 * the cooling devices at state 0. A dropping trend in that state makes
+	 * step_wise jump to the upper limit of the cooling map.
+	 */
+	if (!tr->last_ns) {
+		tr->last_ns = now;
+		tr->last_temp = temp;
+		*trend = THERMAL_TREND_RAISING;
+		return 0;
+	}
+
+	/*
+	 * Only allow the rounding used by thermal_zone_device_set_polling().
+	 * Unrounded polling (including the 1 s backstop) needs no slack.
+	 */
+	slack = poll_delay > HZ ? min_t(u64, tr->period_ns / 2,
+				       jiffies_to_nsecs(HZ / 4)) : 0;
+	if (elapsed < tr->period_ns - slack) {
+		*trend = THERMAL_TREND_STABLE;
+		return 0;
+	}
+
+	dp = (s64)tr->tc2 * ((s64)temp - trip->temperature);
+	/* Leave out the _TC1 term if the previous sample is stale, e.g. after suspend. */
+	if (elapsed <= 2 * tr->period_ns)
+		dp += (s64)tr->tc1 * ((s64)temp - tr->last_temp);
+
+	tr->last_ns = now;
+	tr->last_temp = temp;
+
+	if (dp > 0)
+		*trend = THERMAL_TREND_RAISING;
+	else if (dp < 0)
+		*trend = THERMAL_TREND_DROPPING;
+	else
+		*trend = THERMAL_TREND_STABLE;
+
+	return 0;
+}
+
+/*
+ * Decide whether the zone uses the passive cooling equation. Returns the
+ * shortest sampling period in ms, or 0 if no trip has valid constants.
+ */
+static u32 thermal_of_trend_period(const struct thermal_of_trend *trends, int ntrips)
+{
+	u64 min_ns = 0;
+	int i;
+
+	for (i = 0; i < ntrips; i++) {
+		if (trends[i].enabled && (!min_ns || trends[i].period_ns < min_ns))
+			min_ns = trends[i].period_ns;
+	}
+
+	return div_u64(min_ns, NSEC_PER_MSEC);
 }
 
 static struct device_node *of_thermal_zone_find(struct device_node *sensor, int id)
@@ -358,8 +545,13 @@ out:
  */
 static void thermal_of_zone_unregister(struct thermal_zone_device *tz)
 {
+	struct thermal_of_trend *trends;
+
 	thermal_zone_device_disable(tz);
+	scoped_guard(thermal_zone, tz)
+		trends = xa_erase(&thermal_of_trends, tz->id);
 	thermal_zone_device_unregister(tz);
+	kfree(trends);
 }
 
 /**
@@ -388,10 +580,12 @@ static struct thermal_zone_device *thermal_of_zone_register(struct device_node *
 	struct thermal_zone_device_ops of_ops = *ops;
 	struct thermal_zone_device *tz;
 	struct thermal_trip *trips;
+	struct thermal_of_trend *trends;
 	struct thermal_zone_params tzp = {};
 	struct device_node *np;
 	const char *action;
 	int delay, pdelay;
+	u32 trend_period;
 	int ntrips;
 	int ret;
 
@@ -402,7 +596,7 @@ static struct thermal_zone_device *thermal_of_zone_register(struct device_node *
 		return ERR_CAST(np);
 	}
 
-	trips = thermal_of_trips_init(np, &ntrips);
+	trips = thermal_of_trips_init(np, &ntrips, &trends);
 	if (IS_ERR(trips)) {
 		pr_err("Failed to parse trip points for %pOFP id=%d\n", sensor, id);
 		ret = PTR_ERR(trips);
@@ -422,6 +616,23 @@ static struct thermal_zone_device *thermal_of_zone_register(struct device_node *
 
 	of_ops.should_bind = thermal_of_should_bind;
 
+	trend_period = trends ? thermal_of_trend_period(trends, ntrips) : 0;
+	if (trend_period && of_ops.get_trend) {
+		pr_warn("%pOFP: the sensor provides the trend, passive cooling constants ignored\n",
+			np);
+		trend_period = 0;
+	} else if (trend_period) {
+		of_ops.get_trend = thermal_of_get_trend;
+		/* Every evaluation needs a zone update while the trip is reached. */
+		if (!(pdelay ?: delay) || (pdelay ?: delay) > trend_period)
+			pr_warn("%pOFP: passive polling should not be slower than the sampling period of %u ms\n",
+				np, trend_period);
+	}
+	if (!trend_period) {
+		kfree(trends);
+		trends = NULL;
+	}
+
 	ret = of_property_read_string(np, "critical-action", &action);
 	if (!ret && !of_ops.critical) {
 		if (!strcasecmp(action, "reboot"))
@@ -439,6 +650,19 @@ static struct thermal_zone_device *thermal_of_zone_register(struct device_node *
 		goto out_kfree_trips;
 	}
 
+	/*
+	 * The zone is still disabled, so .get_trend() normally runs only after
+	 * this. Without the data it reports an error and the core falls back to
+	 * its own trend.
+	 */
+	if (trends) {
+		ret = xa_err(xa_store(&thermal_of_trends, tz->id, trends, GFP_KERNEL));
+		if (ret) {
+			pr_warn("%pOFP: passive cooling constants not applied: %d\n", np, ret);
+			kfree(trends);
+		}
+	}
+
 	of_node_put(np);
 	kfree(trips);
 
@@ -454,6 +678,7 @@ static struct thermal_zone_device *thermal_of_zone_register(struct device_node *
 
 out_kfree_trips:
 	kfree(trips);
+	kfree(trends);
 out_of_node_put:
 	of_node_put(np);
 
