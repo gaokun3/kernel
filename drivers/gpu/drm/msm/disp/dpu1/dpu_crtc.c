@@ -1511,8 +1511,10 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 	if (IS_ERR(global_state))
 		return PTR_ERR(global_state);
 
+	cstate = to_dpu_crtc_state(crtc_state);
 	if (!crtc_state->enable) {
 		dpu_rm_release(global_state, crtc);
+		cstate->num_mixers = 0;
 		return 0;
 	}
 
@@ -1521,8 +1523,6 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 			     crtc_state->crtc, &topology);
 	if (ret)
 		return ret;
-
-	cstate = to_dpu_crtc_state(crtc_state);
 
 	num_ctl = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 						crtc_state->crtc,
@@ -1539,11 +1539,21 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 
 	for (i = 0; i < num_lm; i++) {
 		int ctl_idx = (i < num_ctl) ? i : (num_ctl-1);
+		struct dpu_hw_mixer *lm = to_dpu_hw_mixer(hw_lm[i]);
+		struct dpu_hw_dspp *dspp = NULL;
+		int dspp_idx;
 
-		cstate->mixers[i].hw_lm = to_dpu_hw_mixer(hw_lm[i]);
+		for (dspp_idx = 0; dspp_idx < num_dspp; dspp_idx++) {
+			struct dpu_hw_dspp *candidate = to_dpu_hw_dspp(hw_dspp[dspp_idx]);
+
+			if (candidate->idx == lm->cap->dspp) {
+				dspp = candidate;
+				break;
+			}
+		}
+		cstate->mixers[i].hw_lm = lm;
 		cstate->mixers[i].lm_ctl = to_dpu_hw_ctl(hw_ctl[ctl_idx]);
-		if (i < num_dspp)
-			cstate->mixers[i].hw_dspp = to_dpu_hw_dspp(hw_dspp[i]);
+		cstate->mixers[i].hw_dspp = dspp;
 	}
 
 	cstate->num_mixers = num_lm;

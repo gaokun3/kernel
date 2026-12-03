@@ -27,6 +27,16 @@ static inline bool reserved_by_other(uint32_t *res_map, int idx,
 	return res_map[idx] && res_map[idx] != crtc_id;
 }
 
+static void _dpu_rm_clear_mapping(uint32_t *res_mapping, int cnt,
+				  uint32_t crtc_id)
+{
+	int i;
+
+	for (i = 0; i < cnt; i++)
+		if (res_mapping[i] == crtc_id)
+			res_mapping[i] = 0;
+}
+
 /**
  * dpu_rm_init - Read hardware catalog and create reservation tracking objects
  *	for all HW blocks.
@@ -358,7 +368,7 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 {
 	int lm_idx[MAX_BLOCKS];
 	int pp_idx[MAX_BLOCKS];
-	int dspp_idx[MAX_BLOCKS] = {0};
+	int dspp_idx[MAX_BLOCKS];
 	int i, lm_count = 0;
 
 	if (!topology->num_lm) {
@@ -368,11 +378,7 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 
 	/*
 	 * First pass: prefer LMs already assigned to this CRTC.
-	 * Skip the capability check — these LMs were already working
-	 * and may have been assigned under a different topology (e.g.
-	 * boot-time topology with num_dspp=0 vs hotplug topology with
-	 * num_dspp>0).  Changing the assignment would trigger an
-	 * unnecessary modeset and break vblank IRQ registration.
+	 * Keep the assignment when it satisfies the new topology.
 	 */
 	for (i = 0; i < ARRAY_SIZE(rm->mixer_blks) &&
 			lm_count < topology->num_lm; i++) {
@@ -385,17 +391,10 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 		lm_count &= ~1;
 		lm_idx[lm_count] = i;
 
-		/*
-		 * For existing LMs, skip the connected-blocks check.
-		 * The HW was already configured and working; re-validating
-		 * against the current topology may reject valid assignments
-		 * (e.g. DSPP_-1 when topology->num_dspp changed).
-		 */
-		pp_idx[lm_count] = to_dpu_hw_mixer(rm->mixer_blks[i])->cap->pingpong - PINGPONG_0;
-		if (topology->num_dspp) {
-			int d = to_dpu_hw_mixer(rm->mixer_blks[i])->cap->dspp - DSPP_0;
-			dspp_idx[lm_count] = (d >= 0 && d < ARRAY_SIZE(rm->dspp_blks)) ? d : 0;
-		}
+		if (!_dpu_rm_check_lm_and_get_connected_blks(rm, global_state,
+				crtc_id, i, &pp_idx[lm_count],
+				&dspp_idx[lm_count], topology))
+			continue;
 
 		++lm_count;
 
@@ -412,12 +411,12 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 			if (global_state->mixer_to_crtc_id[j] != crtc_id)
 				continue;
 
+			if (!_dpu_rm_check_lm_and_get_connected_blks(rm, global_state,
+					crtc_id, j, &pp_idx[lm_count],
+					&dspp_idx[lm_count], topology))
+				continue;
+
 			lm_idx[lm_count] = j;
-			pp_idx[lm_count] = to_dpu_hw_mixer(rm->mixer_blks[j])->cap->pingpong - PINGPONG_0;
-			if (topology->num_dspp) {
-				int d = to_dpu_hw_mixer(rm->mixer_blks[j])->cap->dspp - DSPP_0;
-				dspp_idx[lm_count] = (d >= 0 && d < ARRAY_SIZE(rm->dspp_blks)) ? d : 0;
-			}
 			++lm_count;
 		}
 	}
@@ -471,11 +470,18 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 		return -ENAVAIL;
 	}
 
+	_dpu_rm_clear_mapping(global_state->mixer_to_crtc_id,
+			ARRAY_SIZE(global_state->mixer_to_crtc_id), crtc_id);
+	_dpu_rm_clear_mapping(global_state->pingpong_to_crtc_id,
+			PINGPONG_CWB_0 - PINGPONG_0, crtc_id);
+	_dpu_rm_clear_mapping(global_state->dspp_to_crtc_id,
+			ARRAY_SIZE(global_state->dspp_to_crtc_id), crtc_id);
+
 	for (i = 0; i < lm_count; i++) {
 		global_state->mixer_to_crtc_id[lm_idx[i]] = crtc_id;
 		global_state->pingpong_to_crtc_id[pp_idx[i]] = crtc_id;
-		global_state->dspp_to_crtc_id[dspp_idx[i]] =
-			topology->num_dspp ? crtc_id : 0;
+		if (topology->num_dspp)
+			global_state->dspp_to_crtc_id[dspp_idx[i]] = crtc_id;
 
 		trace_dpu_rm_reserve_lms(lm_idx[i] + LM_0, crtc_id,
 					 pp_idx[i] + PINGPONG_0);
@@ -789,17 +795,6 @@ static int _dpu_rm_make_reservation(
 	}
 
 	return ret;
-}
-
-static void _dpu_rm_clear_mapping(uint32_t *res_mapping, int cnt,
-				  uint32_t crtc_id)
-{
-	int i;
-
-	for (i = 0; i < cnt; i++) {
-		if (res_mapping[i] == crtc_id)
-			res_mapping[i] = 0;
-	}
 }
 
 /**
