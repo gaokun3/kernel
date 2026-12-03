@@ -598,7 +598,7 @@
 		};
 
 		sys-therm1-thermal {
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <5000>;
 
 			thermal-sensors = <&pmk8280_adc_tm 0>;
 
@@ -607,6 +607,9 @@
 					temperature = <54000>;
 					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <1>;
+					thermal-constant-2 = <2>;
+					sampling-period-ms = <5000>;
 				};
 
 				sys-therm1-crit {
@@ -633,7 +636,7 @@
 		};
 
 		sys-therm2-thermal {
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <5000>;
 
 			thermal-sensors = <&pmk8280_adc_tm 1>;
 
@@ -642,6 +645,9 @@
 					temperature = <58000>;
 					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <0>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <5000>;
 				};
 
 				sys-therm2-crit {
@@ -668,7 +674,7 @@
 		};
 
 		sys-therm3-thermal {
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <5000>;
 
 			thermal-sensors = <&pmk8280_adc_tm 2>;
 
@@ -677,12 +683,18 @@
 					temperature = <58000>;
 					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <0>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <20000>;
 				};
 
 				sys_therm3_alert1: trip-point1 {
 					temperature = <65000>;
 					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <0>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <5000>;
 				};
 
 				sys-therm3-crit {
@@ -714,7 +726,7 @@
 		};
 
 		sys-therm4-thermal {
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <5000>;
 
 			thermal-sensors = <&pmk8280_adc_tm 3>;
 
@@ -723,6 +735,9 @@
 					temperature = <64000>;
 					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <1>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <5000>;
 				};
 
 				sys-therm4-crit {
@@ -758,6 +773,9 @@
 					temperature = <95000>;
 					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <1>;
+					thermal-constant-2 = <2>;
+					sampling-period-ms = <1000>;
 				};
 			};
 
