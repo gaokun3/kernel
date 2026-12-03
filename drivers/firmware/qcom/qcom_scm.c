@@ -34,6 +34,7 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
 #include "qcom_scm.h"
+#include "gaokun3_fpcmd_scm.h"
 #include "qcom_tzmem.h"
 
 static u32 download_mode;
@@ -108,13 +109,20 @@ enum qcom_scm_qseecom_tz_owner {
 enum qcom_scm_qseecom_tz_svc {
 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
 	QSEECOM_TZ_SVC_APP_MGR			= 1,
+	QSEECOM_TZ_SVC_LISTENER			= 2,
 	QSEECOM_TZ_SVC_INFO			= 6,
 };
 
 enum qcom_scm_qseecom_tz_cmd_app {
+	QSEECOM_TZ_CMD_APP_START		= 1,
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
+	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
 };
+
+#define QSEECOM_TZ_CMD_LISTENER_RESPONSE		3
+#define QSEECOM_LISTENER_FAILURE		1
+#define QSEECOM_FP_MAX_LISTENER_ROUNDS		256
 
 enum qcom_scm_qseecom_tz_cmd_info {
 	QSEECOM_TZ_CMD_INFO_VERSION		= 3,
@@ -2095,18 +2103,42 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 	return 0;
 }
 
-/**
- * qcom_scm_qseecom_call() - Perform a QSEECOM SCM call.
- * @desc: SCM call descriptor.
- * @res:  SCM call response (output).
- *
- * Performs the QSEECOM SCM call described by @desc, returning the response in
- * @rsp.
- *
- * Return: Zero on success, nonzero on failure.
- */
-static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
-				 struct qcom_scm_qseecom_resp *res)
+static int qcom_scm_gaokun3_fp_finish(struct qcom_scm_qseecom_resp *res)
+{
+	struct qcom_scm_desc reply = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_LISTENER,
+		.cmd = QSEECOM_TZ_CMD_LISTENER_RESPONSE,
+		.arginfo = QCOM_SCM_ARGS(2),
+		.args[1] = QSEECOM_LISTENER_FAILURE,
+	};
+	unsigned int rounds = 0;
+	int ret;
+
+	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
+
+	while (res->result == QSEECOM_RESULT_INCOMPLETE) {
+		if (res->resp_type != QSEECOM_SCM_RES_QSEOS_LISTENER_ID ||
+		    res->data > U32_MAX)
+			return -EPROTO;
+		if (rounds++ == QSEECOM_FP_MAX_LISTENER_ROUNDS)
+			return -ELOOP;
+
+		reply.args[0] = res->data;
+		ret = __qcom_scm_qseecom_call(&reply, res);
+		if (ret)
+			return ret;
+	}
+
+	if (res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER)
+		return -EBUSY;
+
+	return 0;
+}
+
+static int qcom_scm_qseecom_call_internal(const struct qcom_scm_desc *desc,
+					 struct qcom_scm_qseecom_resp *res,
+					 bool fingerprint)
 {
 	int status;
 
@@ -2118,6 +2150,8 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 
 	mutex_lock(&qcom_scm_qseecom_call_lock);
 	status = __qcom_scm_qseecom_call(desc, res);
+	if (!status && fingerprint)
+		status = qcom_scm_gaokun3_fp_finish(res);
 	mutex_unlock(&qcom_scm_qseecom_call_lock);
 
 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
@@ -2141,6 +2175,12 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
 
 	return 0;
+}
+
+static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+				struct qcom_scm_qseecom_resp *res)
+{
+	return qcom_scm_qseecom_call_internal(desc, res, false);
 }
 
 /**
@@ -2231,12 +2271,13 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
 
 /**
- * qcom_scm_qseecom_app_send() - Send to and receive data from a given QSEE app.
+ * qcom_scm_qseecom_app_send_internal() - Exchange data with a QSEE app.
  * @app_id:   The ID of the target app.
  * @req:      Request buffer sent to the app (must be TZ memory)
  * @req_size: Size of the request buffer.
  * @rsp:      Response buffer, written to by the app (must be TZ memory)
  * @rsp_size: Size of the response buffer.
+ * @fingerprint: Resolve listener requests with failure for the fingerprint TA.
  *
  * Sends a request to the QSEE app associated with the given ID and read back
  * its response. The caller must provide two DMA memory regions, one for the
@@ -2246,8 +2287,9 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
  *
  * Return: Zero on success, nonzero on failure.
  */
-int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
-			      void *rsp, size_t rsp_size)
+static int qcom_scm_qseecom_app_send_internal(u32 app_id, void *req, size_t req_size,
+					      void *rsp, size_t rsp_size,
+					      bool fingerprint)
 {
 	struct qcom_scm_qseecom_resp res = {};
 	struct qcom_scm_desc desc = {};
@@ -2270,7 +2312,7 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 	desc.args[3] = rsp_phys;
 	desc.args[4] = rsp_size;
 
-	status = qcom_scm_qseecom_call(&desc, &res);
+	status = qcom_scm_qseecom_call_internal(&desc, &res, fingerprint);
 
 	if (status)
 		return status;
@@ -2280,7 +2322,93 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 
 	return 0;
 }
+
+int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+			     void *rsp, size_t rsp_size)
+{
+	return qcom_scm_qseecom_app_send_internal(app_id, req, req_size, rsp,
+						  rsp_size, false);
+}
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+
+int qcom_scm_gaokun3_fp_start(void *image, size_t size, u32 *app_id,
+			     bool *uncertain)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_APP_MGR,
+		.cmd = QSEECOM_TZ_CMD_APP_START,
+		.arginfo = QCOM_SCM_ARGS(3),
+	};
+	phys_addr_t addr;
+	int ret;
+
+	*uncertain = false;
+	if (!of_machine_is_compatible("huawei,gaokun3"))
+		return -ENODEV;
+	if (!image || !size || size > GAOKUN3_FP_STAGE_SIZE)
+		return -EINVAL;
+
+	addr = qcom_tzmem_to_phys(image);
+	if (!addr || !IS_ALIGNED(addr, GAOKUN3_FP_STAGE_SIZE) ||
+	    addr > U32_MAX - (GAOKUN3_FP_STAGE_SIZE - 1))
+		return -ERANGE;
+
+	desc.args[1] = size;
+	desc.args[2] = addr;
+	*uncertain = true;
+	ret = qcom_scm_qseecom_call_internal(&desc, &res, true);
+	if (ret)
+		return ret;
+	if (res.result == QSEECOM_RESULT_FAILURE) {
+		*uncertain = false;
+		return -EIO;
+	}
+	if (res.result != QSEECOM_RESULT_SUCCESS ||
+	    res.resp_type != QSEECOM_SCM_RES_APP_ID ||
+	    !res.data || res.data > U32_MAX)
+		return -EPROTO;
+
+	*app_id = res.data;
+	*uncertain = false;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_gaokun3_fp_start);
+
+int qcom_scm_gaokun3_fp_stop(u32 app_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_APP_MGR,
+		.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = app_id,
+	};
+	int ret;
+
+	if (!of_machine_is_compatible("huawei,gaokun3"))
+		return -ENODEV;
+
+	ret = qcom_scm_qseecom_call_internal(&desc, &res, true);
+	if (ret)
+		return ret;
+
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_gaokun3_fp_stop);
+
+int qcom_scm_gaokun3_fp_send(u32 app_id, void *req, size_t req_size,
+			   void *rsp, size_t rsp_size)
+{
+	if (!of_machine_is_compatible("huawei,gaokun3"))
+		return -ENODEV;
+
+	return qcom_scm_qseecom_app_send_internal(app_id, req, req_size, rsp,
+						  rsp_size, true);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_gaokun3_fp_send);
 
 /*
  * We do not yet support re-entrant calls via the qseecom interface. To prevent
