@@ -706,6 +706,9 @@ static int _dpu_rm_reserve_dsc(struct dpu_rm *rm,
 			       uint32_t crtc_id,
 			       const struct msm_display_topology *top)
 {
+	_dpu_rm_clear_mapping(global_state->dsc_to_crtc_id,
+			ARRAY_SIZE(global_state->dsc_to_crtc_id), crtc_id);
+
 	if (!top->num_dsc || !top->num_intf)
 		return 0;
 
