@@ -1,3 +1,4 @@
+obj-$(CONFIG_GAOKUN3_FPCMD) += qcom_qseecom_fpcmd.o
 # SPDX-License-Identifier: GPL-2.0
 #
 # Makefile for the linux kernel.

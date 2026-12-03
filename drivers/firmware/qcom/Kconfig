@@ -1,3 +1,12 @@
+config GAOKUN3_FPCMD
+	bool "Gaokun3 FTE7001 restricted fingerprint transport"
+	depends on QCOM_QSEECOM && QCOM_SCM=y
+	default n
+	help
+	  Fixed ioctl transport for the signed FocalTech fingerprint TA.
+	  Requires the downstream QSEE app-load/shutdown/listener patch.
+	  No TA calls occur until userspace explicitly requests them.
+
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # For a description of the syntax of this configuration file,
