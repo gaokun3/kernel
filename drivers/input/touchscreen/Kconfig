@@ -1430,4 +1430,21 @@ config TOUCHSCREEN_HIMAX_HX83121A_SPI
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83121a_spi.
+
+config TOUCHSCREEN_HIMAX_HX83121A_PEN
+	tristate "Himax HX83121A cascade slave (active pen)"
+	depends on SPI && POWER_SUPPLY
+	depends on DRM || !DRM
+	help
+	  Say Y here to enable the pen-sensing cascade slave of the Himax
+	  HX83121A touch controller in the HUAWEI MateBook E Go (gaokun3).
+	  The driver hands the raw pen frames to userspace through
+	  /dev/gk3_pen, where gk3pend turns them into a stylus, and
+	  registers the pen's battery as a power supply.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called himax_hx83121a_pen.
+
 endif
