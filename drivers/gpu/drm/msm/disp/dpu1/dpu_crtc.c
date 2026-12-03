@@ -817,6 +817,23 @@ static int _dpu_crtc_panel_bank(struct drm_crtc_state *state)
 	return -1;
 }
 
+static bool dpu_crtc_needs_dspp(struct drm_crtc_state *state)
+{
+	return state->ctm || state->gamma_lut || _dpu_crtc_has_panel_cal(state);
+}
+
+static bool dpu_crtc_has_dspp(struct drm_crtc_state *state)
+{
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	unsigned int mixer;
+
+	for (mixer = 0; mixer < cstate->num_mixers; mixer++)
+		if (!cstate->mixers[mixer].hw_dspp)
+			return false;
+
+	return cstate->num_mixers != 0;
+}
+
 static u32 _dpu_crtc_pcc_s3_15(s64 val)
 {
 	return clamp_t(s64, val, -BIT(17), BIT(17) - 1) & GENMASK(17, 0);
@@ -896,7 +913,6 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	struct dpu_hw_dspp *dspp;
 	int i;
 
-	/* DSPPs change only along with color_mgmt_changed or a modeset */
 	if (!state->color_mgmt_changed && !modeset &&
 	    bank == dpu_crtc->gamut_bank)
 		return;
@@ -1480,8 +1496,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut ||
-	    _dpu_crtc_has_panel_cal(crtc_state))
+	if (dpu_crtc_needs_dspp(crtc_state))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1578,6 +1593,10 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 
 	DRM_DEBUG_ATOMIC("%d\n", crtc->base.id);
 
+	if (new_crtc_state->enable && dpu_crtc_needs_dspp(new_crtc_state) &&
+	    !dpu_crtc_has_dspp(old_crtc_state))
+		new_crtc_state->mode_changed = true;
+
 	/* there might be cases where encoder needs a modeset too */
 	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_crtc_state->encoder_mask) {
 		if (dpu_encoder_needs_modeset(drm_enc, new_crtc_state->state))
@@ -1607,8 +1626,7 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
-	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
-	    crtc_state->color_mgmt_changed) {
+	if (crtc_state->mode_changed || crtc_state->connectors_changed) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
