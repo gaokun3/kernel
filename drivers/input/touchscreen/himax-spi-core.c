@@ -58,6 +58,7 @@ HIMAX_MAX_TX + HIMAX_MAX_RX) * 2)
 #define HIMAX_FRAME_GRID_OFFSET				4
 #define HIMAX_FRAME_STATUS_OFFSET			(HIMAX_FRAME_GRID_OFFSET + HX_PIXELS * 2)
 #define HIMAX_FRAME_CHECK_SIZE				(HIMAX_FRAME_STATUS_OFFSET + 128 * 2)
+#define HIMAX_STATUS_IDLE				0
 #define HIMAX_STATUS_FW_RESET				6
 #define HIMAX_BAD_FRAME_LIMIT				5
 #define HIMAX_CHECK_RECOVERY_LIMIT			3
@@ -151,6 +152,7 @@ struct himax_ts_data {
 	bool gaokun3;
 	bool frame_checks;
 	bool frame_format_seen;
+	bool firmware_idle;
 	u8 bad_frames;
 	u8 checksum_recoveries;
 	u8 restart_recoveries;
@@ -158,6 +160,7 @@ struct himax_ts_data {
 	u32 frames_bad;
 	u32 fw_resets;
 	u32 recoveries;
+	u32 firmware_idle_frames;
 	u16 empty_frames;
 	u64 fast_idle_skipped;
 	u64 fast_idle_wakeups;
@@ -688,6 +691,7 @@ static int himax_hw_reinit(struct himax_ts_data *ts, bool check_crc)
 
 	ts->awaiting_empty_frame = true;
 	ts->bad_frames = 0;
+	ts->firmware_idle = false;
 	himax_release_all_touches(ts);
 
 	ret = hx83121a_chip_detect(ts);
@@ -749,6 +753,7 @@ static int himax_hw_reinit_retry(struct himax_ts_data *ts, bool check_crc,
 static void himax_power_down(struct himax_ts_data *ts)
 {
 	ts->awaiting_empty_frame = true;
+	ts->firmware_idle = false;
 	himax_release_all_touches(ts);
 	gpiod_set_value_cansleep(ts->gpiod_rst, 1);
 }
@@ -1051,10 +1056,11 @@ static ssize_t frame_stats_show(struct device *dev,
 {
 	struct himax_ts_data *ts = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "checksum=%u read_errors=%u bad_frames=%u fw_resets=%u recoveries=%u\n",
+	return sysfs_emit(buf, "checksum=%u read_errors=%u bad_frames=%u fw_resets=%u recoveries=%u ic_idle=%u idle_frames=%u\n",
 			  READ_ONCE(ts->frame_checks), READ_ONCE(ts->frames_read_err),
 			  READ_ONCE(ts->frames_bad), READ_ONCE(ts->fw_resets),
-			  READ_ONCE(ts->recoveries));
+			  READ_ONCE(ts->recoveries), READ_ONCE(ts->firmware_idle),
+			  READ_ONCE(ts->firmware_idle_frames));
 }
 static DEVICE_ATTR_RO(frame_stats);
 
@@ -1149,6 +1155,7 @@ static void himax_frame_recover(struct himax_ts_data *ts, const char *why)
 	ts->bad_frames = 0;
 	ts->recoveries++;
 	ts->awaiting_empty_frame = true;
+	ts->firmware_idle = false;
 	dev_warn_ratelimited(ts->dev, "%s, reinitializing touch controller\n", why);
 	himax_release_all_touches(ts);
 	himax_int_enable(ts, false);
@@ -1201,6 +1208,18 @@ static bool himax_frame_ready(struct himax_ts_data *ts)
 	}
 	ts->restart_recoveries = 0;
 	return true;
+}
+
+static void himax_track_firmware_idle(struct himax_ts_data *ts)
+{
+	bool idle = ts->frame_checks &&
+		    himax_frame_status(ts->event_buf, HIMAX_STATUS_IDLE) == 1;
+
+	if (ts->firmware_idle && !idle)
+		ts->empty_frames = 0;
+	if (idle)
+		ts->firmware_idle_frames++;
+	ts->firmware_idle = idle;
 }
 
 static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
@@ -1315,6 +1334,8 @@ static irqreturn_t himax_ts_thread(int irq, void *data)
 
 	if (!himax_frame_ready(ts))
 		goto out_unlock;
+
+	himax_track_firmware_idle(ts);
 
 	if (!fast_idle) {
 		ts->empty_frames = 0;
