@@ -1659,6 +1659,20 @@ static int hid_resume(struct usb_interface *intf)
 
 	status = hid_resume_common(hid, true);
 	dev_dbg(&intf->dev, "resume status %d\n", status);
+
+	/*
+	 * Not before hid_resume_common(): the device sends what it queued in
+	 * suspend as soon as it gets this, and reports that go out with no IN
+	 * pending can share a packet, of which hid_report_raw_event() parses
+	 * only the first.
+	 */
+	if (hid->quirks & HID_QUIRK_IDLE_ON_RESUME) {
+		status = hid_set_idle(interface_to_usbdev(intf),
+				      intf->cur_altsetting->desc.bInterfaceNumber, 0, 0);
+		if (status < 0)
+			hid_warn(hid, "SET_IDLE on resume failed: %d\n", status);
+	}
+
 	return 0;
 }
 

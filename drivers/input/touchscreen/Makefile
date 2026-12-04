@@ -121,3 +121,4 @@ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
 obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
 obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83121A_SPI)	+= himax_hx83121a_spi.o
 himax_hx83121a_spi-y			:= himax-spi-core.o hx-algo.o
+obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83121A_PEN)	+= himax_hx83121a_pen.o

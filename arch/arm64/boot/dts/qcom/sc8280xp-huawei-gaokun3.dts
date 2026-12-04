@@ -223,14 +223,16 @@
 
 		linux,cma {
 			compatible = "shared-dma-pool";
-			size = <0x0 0x8000000>;
 			/*
-			 * Keep the default CMA pool below 4 GiB: without this it is
-			 * allocated top-down at 0x878000000, where devices with a
-			 * 32-bit coherent mask (ath11k/MHI) cannot use it and fall
-			 * back to high-order ZONE_DMA buddy allocations on every
-			 * resume.
+			 * Camera (hi846 8MP ABGR8888) and the iris codec need
+			 * several 30 MiB contiguous buffers, so keep the pool at
+			 * 512 MiB. It has to stay below 4 GiB: without the
+			 * alloc-ranges it is allocated top-down at 0x878000000,
+			 * where devices with a 32-bit coherent mask (ath11k/MHI)
+			 * cannot use it and fall back to high-order ZONE_DMA buddy
+			 * allocations on every resume.
 			 */
+			size = <0x0 0x20000000>;
 			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
 			reusable;
 			linux,cma-default;
@@ -244,6 +246,25 @@
 	};
 
 	thermal-zones {
+		/*
+		 * Expose the big-cluster TSENS sensor (&tsens1 9) as standard
+		 * "cpu-thermal" so Linux desktop monitors (GNOME Resources,
+		 * Mission Center, etc.) recognize the CPU package temperature.
+		 */
+		/delete-node/ cluster1-thermal;
+
+		cpu-thermal {
+			thermal-sensors = <&tsens1 9>;
+
+			trips {
+				cpu-crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+		};
+
 		/* First-stage CPU thermal policy; implemented by GPT-6.1-Sol. */
 		cpu0-thermal {
 			polling-delay-passive = <250>;
@@ -597,26 +618,23 @@
 			};
 		};
 
-		skin-temp-thermal {
-			polling-delay-passive = <250>;
+		sys-therm1-thermal {
+			polling-delay-passive = <5000>;
 
-			thermal-sensors = <&pmk8280_adc_tm 5>;
+			thermal-sensors = <&pmk8280_adc_tm 0>;
 
 			trips {
-				skin_temp_alert0: trip-point0 {
-					temperature = <55000>;
-					hysteresis = <1000>;
+				sys_therm1_alert0: trip-point0 {
+					temperature = <54000>;
+					hysteresis = <2000>;
 					type = "passive";
+					thermal-constant-1 = <1>;
+					thermal-constant-2 = <2>;
+					sampling-period-ms = <5000>;
 				};
 
-				skin_temp_alert1: trip-point1 {
-					temperature = <58000>;
-					hysteresis = <1000>;
-					type = "passive";
-				};
-
-				skin-temp-crit {
-					temperature = <73000>;
+				sys-therm1-crit {
+					temperature = <100000>;
 					hysteresis = <1000>;
 					type = "critical";
 				};
@@ -624,19 +642,176 @@
 
 			cooling-maps {
 				map0 {
-					trip = <&skin_temp_alert0>;
-					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					trip = <&sys_therm1_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT 8>,
+							 <&cpu1 THERMAL_NO_LIMIT 8>,
+							 <&cpu2 THERMAL_NO_LIMIT 8>,
+							 <&cpu3 THERMAL_NO_LIMIT 8>,
+							 <&cpu4 THERMAL_NO_LIMIT 10>,
+							 <&cpu5 THERMAL_NO_LIMIT 10>,
+							 <&cpu6 THERMAL_NO_LIMIT 10>,
+							 <&cpu7 THERMAL_NO_LIMIT 10>,
+							 <&gpu THERMAL_NO_LIMIT 5>;
+				};
+			};
+		};
+
+		sys-therm2-thermal {
+			polling-delay-passive = <5000>;
+
+			thermal-sensors = <&pmk8280_adc_tm 1>;
+
+			trips {
+				sys_therm2_alert0: trip-point0 {
+					temperature = <58000>;
+					hysteresis = <2000>;
+					type = "passive";
+					thermal-constant-1 = <0>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <5000>;
+				};
+
+				sys-therm2-crit {
+					temperature = <100000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&sys_therm2_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT 9>,
+							 <&cpu1 THERMAL_NO_LIMIT 9>,
+							 <&cpu2 THERMAL_NO_LIMIT 9>,
+							 <&cpu3 THERMAL_NO_LIMIT 9>,
+							 <&cpu4 THERMAL_NO_LIMIT 11>,
+							 <&cpu5 THERMAL_NO_LIMIT 11>,
+							 <&cpu6 THERMAL_NO_LIMIT 11>,
+							 <&cpu7 THERMAL_NO_LIMIT 11>,
+							 <&gpu THERMAL_NO_LIMIT 6>;
+				};
+			};
+		};
+
+		sys-therm3-thermal {
+			polling-delay-passive = <5000>;
+
+			thermal-sensors = <&pmk8280_adc_tm 2>;
+
+			trips {
+				sys_therm3_alert0: trip-point0 {
+					temperature = <58000>;
+					hysteresis = <2000>;
+					type = "passive";
+					thermal-constant-1 = <0>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <20000>;
+				};
+
+				sys_therm3_alert1: trip-point1 {
+					temperature = <65000>;
+					hysteresis = <2000>;
+					type = "passive";
+					thermal-constant-1 = <0>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <5000>;
+				};
+
+				sys-therm3-crit {
+					temperature = <100000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&sys_therm3_alert0>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT 5>;
 				};
 
 				map1 {
-					trip = <&skin_temp_alert1>;
-					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					trip = <&sys_therm3_alert1>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		sys-therm4-thermal {
+			polling-delay-passive = <5000>;
+
+			thermal-sensors = <&pmk8280_adc_tm 3>;
+
+			trips {
+				sys_therm4_alert0: trip-point0 {
+					temperature = <64000>;
+					hysteresis = <2000>;
+					type = "passive";
+					thermal-constant-1 = <1>;
+					thermal-constant-2 = <1>;
+					sampling-period-ms = <5000>;
+				};
+
+				sys-therm4-crit {
+					temperature = <100000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&sys_therm4_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT 13>,
+							 <&cpu1 THERMAL_NO_LIMIT 13>,
+							 <&cpu2 THERMAL_NO_LIMIT 13>,
+							 <&cpu3 THERMAL_NO_LIMIT 13>,
+							 <&cpu4 THERMAL_NO_LIMIT 14>,
+							 <&cpu5 THERMAL_NO_LIMIT 14>,
+							 <&cpu6 THERMAL_NO_LIMIT 14>,
+							 <&cpu7 THERMAL_NO_LIMIT 14>,
+							 <&gpu THERMAL_NO_LIMIT 6>;
+				};
+			};
+		};
+
+		sys-therm7-thermal {
+			polling-delay-passive = <1000>;
+
+			thermal-sensors = <&pmk8280_adc_tm 6>;
+
+			trips {
+				sys_therm7_alert0: trip-point0 {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+					thermal-constant-1 = <1>;
+					thermal-constant-2 = <2>;
+					sampling-period-ms = <1000>;
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&sys_therm7_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -1058,6 +1233,33 @@
 	};
 };
 
+&spi20 {
+	pinctrl-0 = <&spi20_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	/*
+	 * The cascade slave of the panel's HX83121A pair, which senses the
+	 * active pen (ACPI THPB/HIMX0002 on \_SB.SP21).  It has no reset line
+	 * of its own: it is reset together with the master.
+	 */
+	pen@0 {
+		compatible = "himax,hx83121a-pen-slave";
+		reg = <0>;
+
+		interrupts-extended = <&tlmm 39 IRQ_TYPE_LEVEL_LOW>;
+
+		/* re-initialised after the screen comes back on */
+		panel = <&panel>;
+
+		spi-max-frequency = <12000000>;
+
+		pinctrl-0 = <&ts1_default>;
+		pinctrl-names = "default";
+	};
+};
+
 &i2c15 {
 	clock-frequency = <400000>;
 
@@ -1074,8 +1276,8 @@
 		enable-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
 		bat-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
 
-		// not stable yet, so comment out it
-		// wakeup-source;
+		/* EC events, such as plugging in a charger, wake the system. */
+		wakeup-source;
 
 		pinctrl-0 = <&ec_default>;
 		pinctrl-names = "default";
@@ -1200,10 +1402,12 @@
 		compatible = "boe,ppc357db1-4", "himax,hx83121a";
 		reg = <0>;
 
-		pinctrl-0 = <&disp_reset_n>, <&mdp_vsync_active>;
+		pinctrl-0 = <&disp_reset_n>, <&mdp_vsync_active>, <&panel_id_default>;
 		pinctrl-names = "default";
 
 		reset-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
+		panel-id-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>,
+				 <&tlmm 91 GPIO_ACTIVE_HIGH>;
 
 		vddi-supply = <&vreg_l2b>;
 		avdd-supply = <&vreg_avdd_5p5>;
@@ -1945,6 +2149,12 @@
 		bias-disable;
 	};
 
+	panel_id_default: panel-id-default-state {
+		pins = "gpio91", "gpio102";
+		function = "gpio";
+		bias-disable;
+	};
+
 	pcie2a_default: pcie2a-default-state {
 		clkreq-n-pins {
 			pins = "gpio142";
@@ -2011,6 +2221,43 @@
 		};
 	};
 
+	/*
+	 * qup20 is gpio87-90 plus gpio92, but gpio92 is the rear camera
+	 * regulator enable on this board: only the four SPI pins are muxed.
+	 */
+	spi20_default: spi20-default-state {
+		miso-n-pins {
+			pins = "gpio87";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		mosi-n-pins {
+			pins = "gpio88";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+
+		clk-n-pins {
+			pins = "gpio89";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+
+		cs-n-pins {
+			pins = "gpio90";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+	};
+
 	spi6_default: spi6-default-state {
 		miso-n-pins {
 			pins = "gpio154";
@@ -2054,6 +2301,15 @@
 
 		reset-n-pins {
 			pins = "gpio99";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	ts1_default: ts1-default-state {
+		int-n-pins {
+			pins = "gpio39";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;

@@ -179,6 +179,50 @@ patternProperties:
                 The active trip type can be used to control other HW to
                 help in cooling e.g. fans can be sped up or slowed down
 
+            thermal-constant-1:
+              $ref: /schemas/types.yaml#/definitions/uint32
+              maximum: 65535
+              description:
+                Weight of the temperature change since the previous evaluation
+                in the passive cooling equation of an ACPI thermal zone (_TC1).
+                Every sampling period, the equation
+                thermal-constant-1 * (Tn - Tn-1) + thermal-constant-2 * (Tn - Tt),
+                with Tt the trip temperature, decides whether the cooling
+                devices of this passive trip go one state deeper (positive) or
+                back (negative), so the mitigation keeps deepening while the
+                zone stays above the trip temperature. Requires
+                thermal-constant-2 and sampling-period-ms.
+
+            thermal-constant-2:
+              $ref: /schemas/types.yaml#/definitions/uint32
+              maximum: 65535
+              description:
+                Weight of the distance from the trip temperature in the passive
+                cooling equation (_TC2), see thermal-constant-1.
+
+            sampling-period-ms:
+              minimum: 1
+              description:
+                Time between two evaluations of the passive cooling equation
+                (_TSP), see thermal-constant-1. The zone's
+                polling-delay-passive should be this period or divide it.
+
+          dependentRequired:
+            thermal-constant-1: [ thermal-constant-2, sampling-period-ms ]
+            thermal-constant-2: [ thermal-constant-1, sampling-period-ms ]
+            sampling-period-ms: [ thermal-constant-1, thermal-constant-2 ]
+
+          if:
+            not:
+              properties:
+                type:
+                  const: passive
+          then:
+            properties:
+              thermal-constant-1: false
+              thermal-constant-2: false
+              sampling-period-ms: false
+
           required:
             - temperature
             - hysteresis
