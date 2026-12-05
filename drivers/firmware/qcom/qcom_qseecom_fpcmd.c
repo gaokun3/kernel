@@ -26,6 +26,16 @@
 #define FP_TA_SIZE	3669575
 #define FP_IO_SZ	SZ_32K
 
+/*
+ * The TA requires the APP_START image physical address to be 4 MiB aligned.
+ * qcom_tzmem backs a STATIC pool with dma_alloc_coherent(), which on this
+ * platform is served by CMA.  cma_alloc_aligned() only guarantees
+ * CONFIG_CMA_ALIGNMENT (8 pages = 1 MiB), so a 4 MiB pool can land at a
+ * non-4 MiB-aligned address.  Allocate one extra stage of slack and use the
+ * aligned subrange inside it; an 8 MiB span always contains a 4 MiB boundary.
+ */
+#define GAOKUN3_FP_STAGE_ALLOC_SIZE	(2 * GAOKUN3_FP_STAGE_SIZE)
+
 static_assert(GDX_IMG_WIDTH == GAOKUN3_FPCMD_GOODIX_WIDTH);
 static_assert(GDX_IMG_HEIGHT == GAOKUN3_FPCMD_GOODIX_HEIGHT);
 static_assert(GDX_IMG_PIXELS * sizeof(u16) == 11520);
@@ -101,11 +111,14 @@ static void fp_free_buffers(void)
 static int fp_load(void)
 {
 	struct qcom_tzmem_pool_config cfg = {
-		.initial_size = GAOKUN3_FP_STAGE_SIZE,
-		.max_size = GAOKUN3_FP_STAGE_SIZE,
+		.initial_size = GAOKUN3_FP_STAGE_ALLOC_SIZE,
+		.max_size = GAOKUN3_FP_STAGE_ALLOC_SIZE,
 		.policy = QCOM_TZMEM_POLICY_STATIC,
 	};
 	struct device *dev = fp_miscdev.parent;
+	void *fp_image;
+	phys_addr_t phys;
+	size_t offset;
 	bool uncertain;
 	int ret;
 
@@ -117,14 +130,21 @@ static int fp_load(void)
 		fp_stage_pool = NULL;
 		return ret;
 	}
-	fp_stage = qcom_tzmem_alloc(fp_stage_pool, GAOKUN3_FP_STAGE_SIZE,
+	fp_stage = qcom_tzmem_alloc(fp_stage_pool, GAOKUN3_FP_STAGE_ALLOC_SIZE,
 				   GFP_KERNEL);
 	if (!fp_stage) {
 		ret = -ENOMEM;
 		goto free_buffers;
 	}
-	memset(fp_stage, 0, GAOKUN3_FP_STAGE_SIZE);
-	ret = fp_request_firmware(dev, FP_TA_FIRMWARE, fp_stage,
+	phys = qcom_tzmem_to_phys(fp_stage);
+	if (!phys) {
+		ret = -EINVAL;
+		goto free_buffers;
+	}
+	offset = ALIGN(phys, GAOKUN3_FP_STAGE_SIZE) - phys;
+	fp_image = fp_stage + offset;
+	memset(fp_image, 0, GAOKUN3_FP_STAGE_SIZE);
+	ret = fp_request_firmware(dev, FP_TA_FIRMWARE, fp_image,
 				  GAOKUN3_FP_STAGE_SIZE, FP_TA_SIZE, fp_ta_sha256);
 	if (ret)
 		goto free_buffers;
@@ -143,7 +163,7 @@ static int fp_load(void)
 		goto free_buffers;
 	}
 
-	ret = qcom_scm_gaokun3_fp_start(fp_stage, FP_TA_SIZE, &fp_app_id, &uncertain);
+	ret = qcom_scm_gaokun3_fp_start(fp_image, FP_TA_SIZE, &fp_app_id, &uncertain);
 	if (!ret) {
 		fp_loaded = true;
 		__module_get(THIS_MODULE);
