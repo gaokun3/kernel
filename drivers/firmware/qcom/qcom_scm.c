@@ -2352,8 +2352,12 @@ int qcom_scm_gaokun3_fp_start(void *image, size_t size, u32 *app_id,
 
 	addr = qcom_tzmem_to_phys(image);
 	if (!addr || !IS_ALIGNED(addr, GAOKUN3_FP_STAGE_SIZE) ||
-	    addr > U32_MAX - (GAOKUN3_FP_STAGE_SIZE - 1))
+	    addr > U32_MAX - (GAOKUN3_FP_STAGE_SIZE - 1)) {
+		dev_err(__scm->dev,
+			"gaokun3 fp: image %pa is not a 4 MiB-aligned address below 4 GiB\n",
+			&addr);
 		return -ERANGE;
+	}
 
 	desc.args[1] = size;
 	desc.args[2] = addr;
@@ -2487,6 +2491,15 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 		return 0;
 
 	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
+
+	/*
+	 * QSEECOM APP_START passes the image physical address as a 32-bit SMC
+	 * argument. On gaokun3 with >4 GiB RAM, qcom_tzmem can otherwise hand
+	 * out a 4 MiB stage above 4 GiB and LOAD fails with -ERANGE.
+	 */
+	if (dma_set_coherent_mask(scm->dev, DMA_BIT_MASK(32)))
+		dev_warn(scm->dev,
+			 "qseecom: failed to set 32-bit DMA mask; APP_START buffers may exceed 4 GiB\n");
 
 	if (!of_machine_device_match(qcom_scm_qseecom_allowlist)) {
 		dev_info(scm->dev, "qseecom: untested machine, skipping\n");
