@@ -385,19 +385,26 @@ static void gaokun_ucsi_handle_altmode(struct gaokun_ucsi_port *port)
 		}
 	}
 
-	if (port->typec_mux && svid == USB_SID_DISPLAYPORT) {
-		port->state.mode = gaokun_ucsi_typec_mux_mode(mode);
-		port->dp_alt.svid = USB_TYPEC_DP_SID;
-		port->dp_alt.mode = USB_TYPEC_DP_MODE;
-		port->state.alt = &port->dp_alt;
+	if (port->typec_mux) {
+		if (svid == USB_SID_DISPLAYPORT) {
+			port->state.mode = gaokun_ucsi_typec_mux_mode(mode);
+			port->dp_alt.svid = USB_TYPEC_DP_SID;
+			port->dp_alt.mode = USB_TYPEC_DP_MODE;
+			port->state.alt = &port->dp_alt;
 
-		port->dp_data.status = DP_STATUS_ENABLED;
-		if (hpd_state)
-			port->dp_data.status |= DP_STATUS_HPD_STATE;
-		if (hpd_irq)
-			port->dp_data.status |= DP_STATUS_IRQ_HPD;
-		port->dp_data.conf = DP_CONF_SET_PIN_ASSIGN(mode);
-		port->state.data = &port->dp_data;
+			port->dp_data.status = DP_STATUS_ENABLED;
+			if (hpd_state)
+				port->dp_data.status |= DP_STATUS_HPD_STATE;
+			if (hpd_irq)
+				port->dp_data.status |= DP_STATUS_IRQ_HPD;
+			port->dp_data.conf = DP_CONF_SET_PIN_ASSIGN(mode);
+			port->state.data = &port->dp_data;
+		} else {
+			port->state.alt = NULL;
+			port->state.data = NULL;
+			port->state.mode = (svid == USB_SID_PD) ?
+					   TYPEC_STATE_USB : TYPEC_STATE_SAFE;
+		}
 
 		ret = typec_mux_set(port->typec_mux, &port->state);
 		if (ret)
