@@ -2287,6 +2287,10 @@ struct qmp_combo {
 	void __iomem *dp_dp_phy;
 
 	struct clk *pipe_clk;
+	struct clk *pipe_mux_clk;
+	struct clk *pipe_phy_clk;
+	struct clk *pipe_ref_clk;
+	bool pipe_clk_parked;
 	struct clk_bulk_data *clks;
 	int num_clks;
 	struct reset_control_bulk_data *resets;
@@ -3627,6 +3631,100 @@ static int qmp_combo_dp_calibrate(struct phy *phy)
 	return ret;
 }
 
+static void qmp_combo_clk_put(void *data)
+{
+	clk_put(data);
+}
+
+static struct clk *qmp_combo_get_hw_clk(struct device *dev, struct clk_hw *hw,
+					const char *con_id)
+{
+	struct clk *clk;
+	int ret;
+
+	clk = clk_hw_get_clk(hw, con_id);
+	if (IS_ERR(clk))
+		return clk;
+
+	ret = devm_add_action_or_reset(dev, qmp_combo_clk_put, clk);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return clk;
+}
+
+static void qmp_combo_init_pipe_mux(struct qmp_combo *qmp)
+{
+	struct clk_hw *hw;
+	int depth;
+
+	if (!qmp->pipe_clk)
+		return;
+
+	hw = __clk_get_hw(qmp->pipe_clk);
+	for (depth = 0; hw && depth < 8; depth++) {
+		if (clk_hw_get_num_parents(hw) == 2) {
+			struct clk_hw *p0 = clk_hw_get_parent_by_index(hw, 0);
+			struct clk_hw *p1 = clk_hw_get_parent_by_index(hw, 1);
+
+			if (p0 == &qmp->pipe_clk_fixed.hw && p1) {
+				struct clk *mux = qmp_combo_get_hw_clk(qmp->dev, hw, "pipe_mux");
+				struct clk *phy = qmp_combo_get_hw_clk(qmp->dev, p0, "pipe_phy");
+				struct clk *ref = qmp_combo_get_hw_clk(qmp->dev, p1, "pipe_ref");
+
+				if (!IS_ERR(mux) && !IS_ERR(phy) && !IS_ERR(ref)) {
+					qmp->pipe_mux_clk = mux;
+					qmp->pipe_phy_clk = phy;
+					qmp->pipe_ref_clk = ref;
+					dev_dbg(qmp->dev, "pipe_clk mux %s (ref=%s) ready for glitch-free Type-C switching\n",
+						clk_hw_get_name(hw), clk_hw_get_name(p1));
+				}
+				return;
+			}
+		}
+		hw = clk_hw_get_parent(hw);
+	}
+}
+
+static bool qmp_combo_pipe_clk_park(struct qmp_combo *qmp)
+{
+	int ret;
+
+	if (qmp->pipe_clk_parked)
+		return true;
+
+	if (!qmp->pipe_mux_clk || !qmp->pipe_ref_clk)
+		return false;
+
+	ret = clk_set_parent(qmp->pipe_mux_clk, qmp->pipe_ref_clk);
+	if (ret) {
+		dev_warn(qmp->dev, "failed to park pipe_clk on ref clock: %d\n", ret);
+		return false;
+	}
+
+	qmp->pipe_clk_parked = true;
+	return true;
+}
+
+static void qmp_combo_pipe_clk_unpark(struct qmp_combo *qmp)
+{
+	int ret;
+
+	if (!qmp->pipe_clk_parked)
+		return;
+
+	if (!qmp->pipe_mux_clk || !qmp->pipe_phy_clk)
+		return;
+
+	ret = clk_set_parent(qmp->pipe_mux_clk, qmp->pipe_phy_clk);
+	if (ret) {
+		dev_warn(qmp->dev, "failed to restore pipe_clk parent: %d\n", ret);
+		return;
+	}
+
+	qmp->pipe_clk_parked = false;
+}
+
 static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
@@ -3661,10 +3759,12 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 		goto err_assert_reset;
 
 	/* In DP-only mode, the pipe clk is still required for USB2 */
-	ret = clk_prepare_enable(qmp->pipe_clk);
-	if (ret) {
-		dev_err(qmp->dev, "pipe_clk enable failed err=%d\n", ret);
-		goto err_disable_clocks;
+	if (!(force && qmp->pipe_clk_parked)) {
+		ret = clk_prepare_enable(qmp->pipe_clk);
+		if (ret) {
+			dev_err(qmp->dev, "pipe_clk enable failed err=%d\n", ret);
+			goto err_disable_clocks;
+		}
 	}
 
 	qphy_setbits(com, QPHY_V3_DP_COM_POWER_DOWN_CTRL, SW_PWRDN);
@@ -3732,7 +3832,8 @@ err_assert_reset:
 err_disable_regulators:
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
 err_decrement_count:
-	qmp->init_count--;
+	if (!force)
+		qmp->init_count--;
 
 	return ret;
 }
@@ -3744,9 +3845,13 @@ static int qmp_combo_com_exit(struct qmp_combo *qmp, bool force)
 	if (!force && --qmp->init_count)
 		return 0;
 
+	if (!force)
+		qmp_combo_pipe_clk_park(qmp);
+
 	reset_control_bulk_assert(cfg->num_resets, qmp->resets);
 
-	clk_disable_unprepare(qmp->pipe_clk);
+	if (!(force && qmp->pipe_clk_parked))
+		clk_disable_unprepare(qmp->pipe_clk);
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
 
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
@@ -3885,7 +3990,8 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 	return 0;
 
 err_disable_pipe_clk:
-	clk_disable_unprepare(qmp->pipe_clk);
+	if (!qmp->pipe_clk_parked)
+		clk_disable_unprepare(qmp->pipe_clk);
 
 	return ret;
 }
@@ -3925,6 +4031,7 @@ static int qmp_combo_usb_init(struct phy *phy)
 		goto out_unlock;
 	}
 
+	qmp_combo_pipe_clk_unpark(qmp);
 	qmp->usb_init_count++;
 
 out_unlock:
@@ -4413,13 +4520,31 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 	qmp->orientation = orientation;
 
 	if (qmp->init_count) {
+		int ret;
+
+		dev_dbg(qmp->dev, "typec switch orientation=%d (init=%d usb=%d dp=%d)\n",
+			orientation, qmp->init_count, qmp->usb_init_count, qmp->dp_init_count);
+
+		/*
+		 * Park pipe_clk on its always-on reference clock (e.g. BI_TCXO)
+		 * and keep the branch gated open while cycling the QMP PHY.
+		 * Otherwise dropping pipe_clk mid-transfer hangs DWC3/xHCI
+		 * during concurrent USB2 enumeration ("HC died").
+		 */
+		qmp_combo_pipe_clk_park(qmp);
 		if (qmp->usb_init_count)
 			qmp_combo_usb_power_off(qmp->usb_phy);
 		qmp_combo_com_exit(qmp, true);
 
-		qmp_combo_com_init(qmp, true);
-		if (qmp->usb_init_count)
-			qmp_combo_usb_power_on(qmp->usb_phy);
+		ret = qmp_combo_com_init(qmp, true);
+		if (ret)
+			goto out_unlock;
+
+		if (qmp->usb_init_count) {
+			ret = qmp_combo_usb_power_on(qmp->usb_phy);
+			if (!ret)
+				qmp_combo_pipe_clk_unpark(qmp);
+		}
 		if (qmp->dp_init_count)
 			cfg->dp_aux_init(qmp);
 	}
@@ -4482,6 +4607,12 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 	qmp->qmpphy_mode = new_mode;
 
 	if (qmp->init_count) {
+		int ret;
+
+		dev_dbg(qmp->dev, "typec mux mode=%d (init=%d usb=%d dp=%d)\n",
+			new_mode, qmp->init_count, qmp->usb_init_count, qmp->dp_init_count);
+
+		qmp_combo_pipe_clk_park(qmp);
 		if (qmp->usb_init_count)
 			qmp_combo_usb_power_off(qmp->usb_phy);
 
@@ -4491,17 +4622,23 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 		qmp_combo_com_exit(qmp, true);
 
 		/* Now everything's powered down, power up the right PHYs */
-		qmp_combo_com_init(qmp, true);
+		ret = qmp_combo_com_init(qmp, true);
+		if (ret)
+			return ret;
 
 		if (new_mode == QMPPHY_MODE_DP_ONLY) {
 			if (qmp->usb_init_count)
 				qmp->usb_init_count--;
+			/* Keep pipe_clk parked on ref clock for USB2 while USB3 PHY is off */
 		}
 
 		if (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
-			qmp_combo_usb_power_on(qmp->usb_phy);
-			if (!qmp->usb_init_count)
-				qmp->usb_init_count++;
+			ret = qmp_combo_usb_power_on(qmp->usb_phy);
+			if (!ret) {
+				qmp_combo_pipe_clk_unpark(qmp);
+				if (!qmp->usb_init_count)
+					qmp->usb_init_count++;
+			}
 		}
 
 		if (new_mode == QMPPHY_MODE_DP_ONLY || new_mode == QMPPHY_MODE_USB3DP) {
@@ -4926,6 +5063,8 @@ static int qmp_combo_probe(struct platform_device *pdev)
 	ret = qmp_combo_register_clocks(qmp, usb_np, dp_np);
 	if (ret)
 		goto err_node_put;
+
+	qmp_combo_init_pipe_mux(qmp);
 
 
 	qmp->usb_phy = devm_phy_create(dev, usb_np, &qmp_combo_usb_phy_ops);
