@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/idr.h>
+#include <linux/iommu.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -261,6 +262,7 @@ struct fastrpc_session_ctx {
 };
 
 struct fastrpc_soc_data {
+	u64 dma_limit_cdsp;
 	u32 sid_pos;
 	u32 dma_addr_bits_cdsp;
 	u32 dma_addr_bits_default;
@@ -2219,6 +2221,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 {
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_session_ctx *sess;
+	struct iommu_domain *domain;
 	struct device *dev = &pdev->dev;
 	int i, sessions = 0;
 	unsigned long flags;
@@ -2261,6 +2264,19 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 		}
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
+	domain = iommu_get_domain_for_dev(dev);
+	if (cctx->domain_id == CDSP_DOMAIN_ID && cctx->soc_data->dma_limit_cdsp &&
+	    domain && iommu_is_dma_domain(domain)) {
+		rc = dma_set_mask_and_coherent(dev,
+					       cctx->soc_data->dma_limit_cdsp);
+		if (rc) {
+			dev_err(dev, "DMA limit %#llx setup failed\n",
+				cctx->soc_data->dma_limit_cdsp);
+			return rc;
+		}
+		return 0;
+	}
+
 	rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
 	if (rc) {
 		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
@@ -2354,6 +2370,17 @@ static const struct fastrpc_soc_data kaanapali_soc_data = {
 	.dma_addr_bits_default = 32,
 };
 
+/*
+ * SC8280XP CDSP QuRT (qurt_mapping_create) rejects 32-bit IOVAs in the top
+ * 256 MiB window (>= 0xf0000000) with AEE_EQURTMEMMAPCREATE.
+ */
+static const struct fastrpc_soc_data sc8280xp_soc_data = {
+	.sid_pos = 32,
+	.dma_addr_bits_cdsp = 32,
+	.dma_addr_bits_default = 32,
+	.dma_limit_cdsp = 0xefffffff,
+};
+
 static const struct fastrpc_soc_data default_soc_data = {
 	.sid_pos = 32,
 	.dma_addr_bits_cdsp = 32,
@@ -2371,6 +2398,9 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	const struct fastrpc_soc_data *soc_data;
 
 	soc_data = device_get_match_data(rdev);
+	if (soc_data == &default_soc_data &&
+	    of_machine_is_compatible("qcom,sc8280xp"))
+		soc_data = &sc8280xp_soc_data;
 
 	err = of_property_read_string(rdev->of_node, "label", &domain);
 	if (err) {
