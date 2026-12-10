@@ -19,6 +19,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/kstrtox.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -32,6 +33,10 @@
 #include <linux/types.h>
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+#ifdef CONFIG_ARM64
+#include <asm/cacheflush.h>
+#endif
 
 #include "qcom_scm.h"
 #include "gaokun3_fpcmd_scm.h"
@@ -2359,6 +2364,19 @@ int qcom_scm_gaokun3_fp_start(void *image, size_t size, u32 *app_id,
 		return -ERANGE;
 	}
 
+#ifdef CONFIG_ARM64
+	/*
+	 * On arm64, arch_dma_prep_coherent() only cleans (without invalidating)
+	 * the cacheable linear-map alias. When CONFIG_INIT_ON_ALLOC_DEFAULT_ON
+	 * is enabled (or CMA pages were recently cached), stale clean lines can
+	 * remain in L1/L2/L3 while HLOS writes the TA image via the non-cacheable
+	 * qcom_tzmem mapping, causing TrustZone's cacheable read during APP_START
+	 * to see stale zeros and fail with -EINVAL.
+	 */
+	dcache_clean_inval_poc((unsigned long)image,
+			       (unsigned long)image + PAGE_ALIGN(size));
+#endif
+
 	desc.args[1] = size;
 	desc.args[2] = addr;
 	*uncertain = true;
@@ -2408,6 +2426,15 @@ int qcom_scm_gaokun3_fp_send(u32 app_id, void *req, size_t req_size,
 {
 	if (!of_machine_is_compatible("huawei,gaokun3"))
 		return -ENODEV;
+
+#ifdef CONFIG_ARM64
+	if (req && req_size)
+		dcache_clean_inval_poc((unsigned long)req,
+				       (unsigned long)req + req_size);
+	if (rsp && rsp_size)
+		dcache_clean_inval_poc((unsigned long)rsp,
+				       (unsigned long)rsp + rsp_size);
+#endif
 
 	return qcom_scm_qseecom_app_send_internal(app_id, req, req_size, rsp,
 						  rsp_size, true);
