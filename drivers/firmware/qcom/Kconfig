@@ -75,13 +75,14 @@ config QCOM_QSEECOM_UEFISECAPP
 	  platforms.
 
 config GAOKUN3_FPCMD
-	tristate "Huawei Gaokun3 Goodix fingerprint QSEE transport"
+	tristate "Huawei Gaokun3 fingerprint QSEE transport (Goodix/FocalTech)"
 	depends on QCOM_QSEECOM && FW_LOADER
+	select CRYPTO_LIB_AES
 	select CRYPTO_LIB_SHA256
 	help
 	  Provide a privileged and exclusive interface to the factory-signed
-	  fingerprint application for Goodix GDIX5125 on the Huawei MateBook
-	  E Go (Gaokun3).
+	  fingerprint application for Goodix GDIX5125 and FocalTech FTE7001
+	  on the Huawei MateBook E Go (Gaokun3).
 	  No fingerprint TA calls are made until an explicit ioctl.
 
 endmenu
