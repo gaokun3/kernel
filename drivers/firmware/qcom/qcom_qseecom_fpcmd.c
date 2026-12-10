@@ -18,6 +18,7 @@
 
 #include <uapi/linux/gaokun3_fpcmd.h>
 
+#include "gaokun3_fpcmd_focaltech.h"
 #include "gaokun3_fpcmd_goodix.h"
 #include "gaokun3_fpcmd_scm.h"
 
@@ -39,6 +40,11 @@
 static_assert(GDX_IMG_WIDTH == GAOKUN3_FPCMD_GOODIX_WIDTH);
 static_assert(GDX_IMG_HEIGHT == GAOKUN3_FPCMD_GOODIX_HEIGHT);
 static_assert(GDX_IMG_PIXELS * sizeof(u16) == 11520);
+static_assert(FT_IMG_WIDTH == GAOKUN3_FPCMD_FOCALTECH_WIDTH);
+static_assert(FT_IMG_HEIGHT == GAOKUN3_FPCMD_FOCALTECH_HEIGHT);
+static_assert(FT_IMG_BYTES == 15680);
+
+#define FP_MAX_IMG_PIXELS	MAX(GDX_IMG_PIXELS, FT_IMG_PIXELS)
 
 static const u8 fp_ta_sha256[SHA256_DIGEST_SIZE] = {
 	0xb0, 0x81, 0x54, 0x3c, 0x7b, 0x6a, 0xe4, 0x36,
@@ -58,12 +64,14 @@ static DEFINE_MUTEX(fp_lock);
 static struct qcom_tzmem_pool *fp_stage_pool, *fp_io_pool;
 static void *fp_stage, *fp_req, *fp_rsp;
 static u32 fp_app_id;
+static u32 fp_sensor = GAOKUN3_FPCMD_SENSOR_GOODIX;
 static bool fp_opened, fp_loaded, fp_quarantined;
 static bool fp_io_failed;
-static u16 fp_pixels[GDX_IMG_PIXELS];
+static u16 fp_pixels[FP_MAX_IMG_PIXELS];
 static struct miscdevice fp_miscdev;
 
 static void gdx_reset_state(void);
+static void ft_reset_state(void);
 
 static int fp_request_firmware(struct device *dev, const char *name, void *buf,
 			       size_t capacity, size_t size,
@@ -202,6 +210,7 @@ static int fp_unload(void)
 	fp_app_id = 0;
 	fp_io_failed = false;
 	gdx_reset_state();
+	ft_reset_state();
 	fp_free_buffers();
 	module_put(THIS_MODULE);
 	return 0;
@@ -640,23 +649,292 @@ static int gdx_probe(void)
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * FocalTech FTE7001 (FT9769 MCU + FT9391 sensor).
+ * Uses the same factory-signed fingerpr.mbn TA with a 12-byte LE32 header
+ * (cmd, wlen, rlen): 0x8023 switches QSEE_SPI_DEVICE_22 to SPI mode 1,
+ * 0x8021 writes a framed SPI command, and 0x8020 reads the MCU response.
+ */
+#define FT_TA_HDR_SIZE		12
+#define FT_WAKE_RETRIES		5
+
+static struct {
+	bool ready;
+} ft;
+
+static void ft_reset_state(void)
+{
+	memset(&ft, 0, sizeof(ft));
+}
+
+static int ft_ta_call(u32 cmd, const u8 *tx, size_t tx_len,
+		      u8 *rx, size_t rx_len)
+{
+	u8 *req = fp_req, *rsp = fp_rsp;
+	size_t req_len = FT_TA_HDR_SIZE + tx_len;
+	size_t rsp_len = FT_TA_HDR_SIZE + rx_len;
+	int ret;
+
+	if (fp_io_failed)
+		return -ESHUTDOWN;
+	if (req_len > FP_IO_SZ || rsp_len > FP_IO_SZ)
+		return -E2BIG;
+
+	memset(req, 0, req_len);
+	put_unaligned_le32(cmd, req);
+	put_unaligned_le32(tx_len, req + 4);
+	put_unaligned_le32(rx_len, req + 8);
+	if (tx_len)
+		memcpy(req + FT_TA_HDR_SIZE, tx, tx_len);
+
+	memset(rsp, 0, rsp_len);
+	ret = qcom_scm_gaokun3_fp_send(fp_app_id, req, req_len, rsp, rsp_len);
+	if (ret) {
+		fp_io_failed = true;
+		pr_err("fpcmd: focaltech secure call %#x failed: %d\n", cmd, ret);
+		return ret;
+	}
+
+	if (rx_len && rx)
+		memcpy(rx, rsp + FT_TA_HDR_SIZE, rx_len);
+	return 0;
+}
+
+static int ft_set_spi_mode1(void)
+{
+	static const u8 zero3[3];
+
+	return ft_ta_call(FT_TA_CMD_SPI_MODE, zero3, sizeof(zero3), NULL, 0);
+}
+
+static int ft_spi_write(const u8 *tx, size_t len)
+{
+	return ft_ta_call(FT_TA_CMD_SPI_WRITE, tx, len, NULL, 0);
+}
+
+static int ft_spi_read(u8 *rx, size_t len)
+{
+	return ft_ta_call(FT_TA_CMD_SPI_READ, NULL, 0, rx, len);
+}
+
+static int ft_wake_mcu(unsigned int retries)
+{
+	static const u8 wake_byte;
+	u8 ping[FT_FRAME_OVERHEAD];
+	u8 raw[7];
+	const u8 *data;
+	size_t data_len;
+	u8 status;
+	unsigned int i;
+	int n, ret;
+
+	n = ft_build_frame(ping, sizeof(ping), FT_CMD_WAKE_PING, NULL, 0);
+	if (n < 0)
+		return n;
+
+	for (i = 0; i < retries; i++) {
+		ret = ft_spi_write(&wake_byte, sizeof(wake_byte));
+		if (ret)
+			return ret;
+		msleep(20);
+		ret = ft_spi_write(ping, n);
+		if (ret)
+			return ret;
+		usleep_range(5000, 5500);
+		ret = ft_spi_read(raw, sizeof(raw));
+		if (ret)
+			return ret;
+		if (!ft_parse_frame(raw, sizeof(raw), &status, &data, &data_len) &&
+		    status == FT_STATUS_OK && data_len == 2 &&
+		    data[0] == 0x55 && data[1] == 0xaa)
+			return 0;
+	}
+	return -EPROTO;
+}
+
+static int ft_sc_cmd(u8 cmd, const u8 *payload, size_t plen,
+		     u8 *reply, size_t max_data, unsigned int delay_ms)
+{
+	u8 frame[32];
+	u8 raw[64];
+	const u8 *data;
+	size_t data_len;
+	size_t rx_len = max_data + FT_FRAME_OVERHEAD;
+	u8 status;
+	int attempt, poll, n, ret;
+
+	if (rx_len > sizeof(raw))
+		return -E2BIG;
+	n = ft_build_frame(frame, sizeof(frame), cmd, payload, plen);
+	if (n < 0)
+		return n;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = ft_spi_write(frame, n);
+		if (ret)
+			return ret;
+		if (delay_ms)
+			fsleep(delay_ms * USEC_PER_MSEC);
+		for (poll = 0; poll < 3; poll++) {
+			ret = ft_spi_read(raw, rx_len);
+			if (ret)
+				return ret;
+			if (!ft_parse_frame(raw, rx_len, &status, &data, &data_len)) {
+				if (status != FT_STATUS_OK || data_len > max_data)
+					return -EPROTO;
+				if (data_len && reply)
+					memcpy(reply, data, data_len);
+				return data_len;
+			}
+			usleep_range(10000, 11000);
+		}
+		if (attempt < 2) {
+			ret = ft_set_spi_mode1();
+			if (ret)
+				return ret;
+			ret = ft_wake_mcu(2);
+			if (ret && fp_io_failed)
+				return ret;
+		}
+	}
+	return -EPROTO;
+}
+
+static int ft_clear_finger_status(void)
+{
+	static const u8 req[] = { FT_INFO_CLEAR_STATUS, 0x01 };
+	u8 reply[1];
+	int ret;
+
+	ret = ft_sc_cmd(FT_CMD_READ_INFO, req, sizeof(req), reply, sizeof(reply), 1);
+	return ret < 0 ? ret : 0;
+}
+
+static int ft_probe(void)
+{
+	int ret;
+
+	ret = ft_set_spi_mode1();
+	if (ret)
+		return ret;
+	return ft_wake_mcu(FT_WAKE_RETRIES);
+}
+
+static int ft_init(void)
+{
+	int ret;
+
+	ret = ft_probe();
+	if (ret)
+		return ret;
+	ret = ft_clear_finger_status();
+	if (ret)
+		return ret;
+	ft.ready = true;
+	return 0;
+}
+
+static int ft_wake(void)
+{
+	int ret;
+
+	ret = ft_probe();
+	if (ret)
+		return ret;
+	if (ft.ready)
+		ret = ft_clear_finger_status();
+	return ret;
+}
+
+static int ft_finger_status(u8 *status)
+{
+	static const u8 req[] = { FT_INFO_FINGER_READY, 0x01 };
+	u8 reply[1];
+	int ret;
+
+	if (!ft.ready)
+		return -ENODEV;
+	ret = ft_sc_cmd(FT_CMD_READ_INFO, req, sizeof(req), reply, sizeof(reply), 1);
+	if (ret < 0)
+		return ret;
+	*status = (ret >= 1 && (reply[0] & 0x01)) ? 1 : 0;
+	return 0;
+}
+
+static int ft_capture(void)
+{
+	static const u8 sram_req[] = {
+		0x34, 0x00,
+		(FT_IMG_BYTES >> 8) & 0xff, FT_IMG_BYTES & 0xff,
+	};
+	u8 frame[16];
+	const u8 *raw, *data;
+	size_t data_len;
+	u8 status;
+	int attempt, n, ret;
+
+	if (!ft.ready)
+		return -ENODEV;
+
+	n = ft_build_frame(frame, sizeof(frame), FT_CMD_READ_SRAM,
+			   sram_req, sizeof(sram_req));
+	if (n < 0)
+		return n;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = ft_spi_write(frame, n);
+		if (ret)
+			return ret;
+		msleep(20);
+		/* Read the 15685-byte framed SRAM response directly into fp_rsp. */
+		ret = ft_ta_call(FT_TA_CMD_SPI_READ, NULL, 0, NULL,
+				 FT_IMG_FRAME_LEN);
+		if (ret)
+			return ret;
+		raw = (const u8 *)fp_rsp + FT_TA_HDR_SIZE;
+		ret = ft_parse_frame(raw, FT_IMG_FRAME_LEN, &status,
+				     &data, &data_len);
+		if (!ret && status == FT_STATUS_OK && data_len == FT_IMG_BYTES) {
+			ret = ft_decrypt_image(data, data_len, fp_pixels);
+			if (ret)
+				return ret;
+			/* Re-arm the MCU for the next finger capture. */
+			ret = ft_clear_finger_status();
+			return fp_io_failed ? ret : 0;
+		}
+		if (attempt < 2) {
+			ret = ft_wake_mcu(2);
+			if (ret && fp_io_failed)
+				return ret;
+		}
+	}
+
+	pr_err("fpcmd: focaltech SRAM image read failed\n");
+	return -EPROTO;
+}
+
 static int fp_copy_capture(void __user *argp)
 {
 	struct gaokun3_fpcmd_capture capture;
+	size_t expected_bytes;
 	void __user *pixels;
 	int ret;
 
+	expected_bytes = fp_sensor == GAOKUN3_FPCMD_SENSOR_FOCALTECH ?
+			 FT_IMG_BYTES : GDX_IMG_PIXELS * sizeof(u16);
+
 	if (copy_from_user(&capture, argp, sizeof(capture)))
 		return -EFAULT;
-	if (capture.reserved || capture.image_bytes != sizeof(fp_pixels) ||
+	if (capture.reserved || capture.image_bytes != expected_bytes ||
 	    !capture.user_ptr)
 		return -EINVAL;
 	pixels = u64_to_user_ptr(capture.user_ptr);
-	if (!access_ok(pixels, sizeof(fp_pixels)))
+	if (!access_ok(pixels, expected_bytes))
 		return -EFAULT;
 
-	ret = gdx_capture();
-	if (!ret && copy_to_user(pixels, fp_pixels, sizeof(fp_pixels)))
+	ret = fp_sensor == GAOKUN3_FPCMD_SENSOR_FOCALTECH ?
+	      ft_capture() : gdx_capture();
+	if (!ret && copy_to_user(pixels, fp_pixels, expected_bytes))
 		ret = -EFAULT;
 	memzero_explicit(fp_pixels, sizeof(fp_pixels));
 	return ret;
@@ -665,6 +943,7 @@ static int fp_copy_capture(void __user *argp)
 static long fp_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
 	void __user *argp = (void __user *)argument;
+	u32 sensor;
 	u8 status;
 	int ret;
 
@@ -675,6 +954,19 @@ static long fp_ioctl(struct file *file, unsigned int command, unsigned long argu
 	if (fp_quarantined)
 		return -EIO;
 
+	if (command == GAOKUN3_FPCMD_IOC_GET_SENSOR)
+		return put_user(fp_sensor, (u32 __user *)argp);
+	if (command == GAOKUN3_FPCMD_IOC_SET_SENSOR) {
+		if (gdx.ready || ft.ready)
+			return -EBUSY;
+		if (get_user(sensor, (u32 __user *)argp))
+			return -EFAULT;
+		if (sensor != GAOKUN3_FPCMD_SENSOR_GOODIX &&
+		    sensor != GAOKUN3_FPCMD_SENSOR_FOCALTECH)
+			return -EINVAL;
+		fp_sensor = sensor;
+		return 0;
+	}
 	if (command == GAOKUN3_FPCMD_IOC_LOAD)
 		return fp_load();
 	if (command == GAOKUN3_FPCMD_IOC_UNLOAD)
@@ -697,19 +989,25 @@ static long fp_ioctl(struct file *file, unsigned int command, unsigned long argu
 
 	switch (command) {
 	case GAOKUN3_FPCMD_IOC_INIT:
-		ret = gdx.ready ? -EBUSY : gdx_init();
+		if (fp_sensor == GAOKUN3_FPCMD_SENSOR_FOCALTECH)
+			ret = ft.ready ? -EBUSY : ft_init();
+		else
+			ret = gdx.ready ? -EBUSY : gdx_init();
 		break;
 	case GAOKUN3_FPCMD_IOC_PROBE:
-		ret = gdx_probe();
+		ret = fp_sensor == GAOKUN3_FPCMD_SENSOR_FOCALTECH ?
+		      ft_probe() : gdx_probe();
 		break;
 	case GAOKUN3_FPCMD_IOC_WAKE:
-		ret = gdx_nop();
+		ret = fp_sensor == GAOKUN3_FPCMD_SENSOR_FOCALTECH ?
+		      ft_wake() : gdx_nop();
 		break;
 	case GAOKUN3_FPCMD_IOC_CAPTURE:
 		ret = fp_copy_capture(argp);
 		break;
 	case GAOKUN3_FPCMD_IOC_GET_FINGER_STATUS:
-		ret = gdx_finger_status(&status);
+		ret = fp_sensor == GAOKUN3_FPCMD_SENSOR_FOCALTECH ?
+		      ft_finger_status(&status) : gdx_finger_status(&status);
 		if (!ret && put_user(status, (u8 __user *)argp))
 			ret = -EFAULT;
 		break;
@@ -740,6 +1038,7 @@ static int fp_release(struct inode *inode, struct file *file)
 {
 	guard(mutex)(&fp_lock);
 	fp_unload();
+	fp_sensor = GAOKUN3_FPCMD_SENSOR_GOODIX;
 	fp_opened = false;
 	return 0;
 }
@@ -786,5 +1085,5 @@ module_platform_driver(fp_driver);
 MODULE_ALIAS("platform:" GAOKUN3_FP_DEVICE);
 MODULE_FIRMWARE(FP_TA_FIRMWARE);
 MODULE_FIRMWARE(FP_GOODIX_CFG);
-MODULE_DESCRIPTION("Gaokun3 Goodix fingerprint QSEE transport");
+MODULE_DESCRIPTION("Gaokun3 Goodix/FocalTech fingerprint QSEE transport");
 MODULE_LICENSE("GPL");
